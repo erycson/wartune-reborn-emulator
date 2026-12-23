@@ -101,6 +101,41 @@ class GameTemplates:
         await asyncio.to_thread(_replace, path, data)
         return templates
 
+    def with_historical_titles(self) -> GameTemplates:
+        """Apply the server/client shared achievement title overlay to a copy."""
+        from .title_bonuses import restored_rows, restored_skill_names
+
+        if not self.rows("AppellInfos") or not self.rows("SkillPropertyTempInfos"):
+            return self
+        titles, props = restored_rows(self.rows("AppellInfos"), self.rows("SkillPropertyTempInfos"))
+        categories = dict(self._categories)
+        categories["AppellInfos"] = [MappingProxyType(row) for row in titles]
+        categories["SkillPropertyTempInfos"] = [MappingProxyType(row) for row in props]
+        skills = restored_skill_names(titles, self.rows("SkillTempInfos"))
+        categories["SkillTempInfos"] = [MappingProxyType(row) for row in skills]
+        return GameTemplates(categories, self._nested)
+
+    def with_restored_compose(self) -> GameTemplates:
+        """Restore the historical Fashion Core unlock without changing other recipes."""
+        from .compose_balance import restored_level
+
+        rows = self.rows("ComposeTempInfos")
+        if not any(restored_level(row) for row in rows):
+            return self
+        categories = dict(self._categories)
+        categories["ComposeTempInfos"] = [
+            MappingProxyType(dict(row, NeedMinLevel="30")) if restored_level(row) else row
+            for row in rows
+        ]
+        return GameTemplates(categories, self._nested)
+
+    def fork(self) -> GameTemplates:
+        """Independent lists and indexes over the same read-only template rows."""
+        return GameTemplates(
+            {name: list(rows) for name, rows in self._categories.items()},
+            {name: list(rows) for name, rows in self._nested.items()},
+        )
+
     @property
     def categories(self) -> list[str]:
         return sorted(self._categories)

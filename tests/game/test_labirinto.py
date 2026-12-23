@@ -9,7 +9,7 @@ import pytest
 
 from tests.game.harness import Game, logged_in
 from tests.test_end_to_end import TEMPLATES
-from wartune_server.domain.models import Item, PlayerSnapshot
+from wartune_server.domain.models import Item, Pawn, PlayerSnapshot
 from wartune_server.game import battle as battle_mod
 from wartune_server.game import maze as mz
 from wartune_server.game import sweep as sw
@@ -95,6 +95,51 @@ async def test_start_luta_portal_e_varredura(tmp_path: Path, monkeypatch: pytest
         assert 4205 not in [p.code for p in await g.idle()]
 
 
+@pytest.mark.parametrize("kind", [mz.CATACOMBS, mz.NECROPOLIS])
+@pytest.mark.parametrize("floor,hero_pos,troop_pos", [(1, 1, 3), (5, 3, 1)])
+async def test_towers_use_deployed_troops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: mz.Kind, floor: int, hero_pos: int, troop_pos: int
+) -> None:
+    async with logged_in(tmp_path, novice=READY) as g:
+        snap = _snap(g)
+        assert snap.leader is not None
+        snap.leader.fight_pos = hero_pos
+        pawn = next((p for p in snap.pawns if p.template_id == 10101), None)
+        if pawn is None:
+            pawn = Pawn(g.user_id, 10101)
+            snap.pawns.append(pawn)
+        for other in snap.pawns:
+            other.army_count = 0
+        pawn.army_count, pawn.castle_count, pawn.fight_pos = 100, 200, troop_pos
+        await g.server.services.characters.save(snap.leader, *snap.pawns)
+        s = g.server.online.get(g.user_id)
+        assert s is not None
+        if kind == mz.NECROPOLIS:
+            _set(g, mz.Tower(record=100))
+        mz.store(snap, mz.Tower(index=floor, record=floor), s.ctx.clock.now(), kind)
+        g.client.send(8296, pb.EnterTowerInfoMsg(campaignId=kind.campaign, chooseIndex=0))
+        await g.idle()
+
+        async def win(battle: battle_mod.Battle) -> bool:
+            for unit in battle.units:
+                if unit.side != 1:
+                    unit.hp = 0
+            return True
+
+        monkeypatch.setattr(battle_mod.Battle, "_fight", win)
+        g.client.send(5125, pb.CampaignReqMsg(paraInt1=mz.map_of(floor, kind) * 100 + 2, paraBool1=True))
+        prep = pb.BattlePrepareMsg.FromString((await g.until(157))[-1].body)
+        hero = next(h for h in prep.heros if h.userId == g.user_id)
+        troops = [u for u in prep.soldiers if u.side == 1]
+        assert (hero.pos, hero.pawnTempId) == (hero_pos + 3, 10101)
+        assert [(u.livingId, u.tempId, u.pos) for u in troops] == [
+            (2, 10101, troop_pos), (3, 10101, troop_pos + 6)
+        ]
+        ids = [u.livingId for u in [*prep.heros, *prep.soldiers]]
+        assert len(ids) == len(set(ids))
+        await g.fight(prep)
+
+
 async def test_varredura_do_labirinto(tmp_path: Path) -> None:
     """(só turco: yeralti #2-#26) a varredura do andar 1 acelerada: 4425 status 11 com cIndex/eIndex 1, o 83 da EXP;
     o totalGp sobe 400 e o andar vai a 2."""
@@ -134,3 +179,29 @@ async def test_bau_do_chefe(tmp_path: Path) -> None:
         assert pb.TowerInfoMsg.FromString(got[-2].body).itemTempIds == "2050501,2|208009,2"
         assert pb.ChatChannelMsg.FromString(got[-1].body).encodeMsg.startswith("Received")
         assert {i.template_id for i in _snap(g).items if isinstance(i, Item)} >= {2050501, 208009}
+
+
+@pytest.mark.parametrize("kind,floor", [(mz.CATACOMBS, 100), (mz.NECROPOLIS, 30)])
+async def test_final_tower_floor_returns_from_battle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: mz.Kind, floor: int
+) -> None:
+    async with logged_in(tmp_path, novice=READY) as g:
+        s = g.server.online.get(g.user_id)
+        assert s is not None
+        if kind == mz.NECROPOLIS:
+            _set(g, mz.Tower(record=100))
+        mz.store(_snap(g), mz.Tower(index=floor, record=floor), s.ctx.clock.now(), kind)
+        g.client.send(8296, pb.EnterTowerInfoMsg(campaignId=kind.campaign, chooseIndex=0))
+        await g.idle()
+        map_id = mz.map_of(floor, kind)
+        got = await _win(g, map_id * 100 + 2, monkeypatch)
+        report = pb.BattleReportMsg.FromString(next(p.body for p in got if p.code == 4103))
+        assert report.battleResult == 1
+        assert s.campaign is not None and s.campaign.run is None
+        assert s.campaign.ending is None
+        g.client.send(5035, pb.LoginStateMsg(state=4))
+        await g.idle()
+        assert s.campaign is not None and s.campaign.over is None
+        assert s.campaign.node(map_id * 100 + 2)["state"] == 8
+        assert s.campaign.node(map_id * 100 + 4)["state"] == 16
+        assert mz.record(_snap(g), kind) == floor

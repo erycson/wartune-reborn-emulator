@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from types import TracebackType
 from typing import Any, Self
 
-from sqlalchemy import delete, exists, func, select
+from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..domain.models import (
@@ -71,6 +71,31 @@ class SqlAccountRepository(_Repo):
         return await self._s.scalar(select(Account).where(Account.username == username))  # type: ignore[arg-type]
 
 
+    async def lifetime_recharged(self, account_id: int) -> int:
+        c: Any = Character
+        ledger: Any = CashLedger
+        query = select(func.coalesce(func.sum(ledger.delta_point), 0)).select_from(ledger).join(
+            c, c.id == ledger.character_id
+        ).where(c.account_id == account_id, ledger.reason == "recharge", ledger.delta_point > 0)
+        return int(await self._s.scalar(query) or 0)
+
+    async def claim_special_pack(self, account_id: int) -> bool:
+        """Reserve the one-time account reward in the same transaction as its mail."""
+        a: Any = Account
+        result: Any = await self._s.execute(
+            update(a).where(a.id == account_id, a.special_pack_sent.is_(False)).values(special_pack_sent=True)
+        )
+        if result.rowcount != 1:
+            return False
+        # The old local GM script already mailed this exact pack to some characters.
+        e: Any = EventState
+        c: Any = Character
+        legacy = select(e.id).join(c, c.id == e.character_id).where(
+            c.account_id == account_id, e.key == "gm:legendary_jewelry_debuts", e.value != 0
+        ).limit(1)
+        return await self._s.scalar(legacy) is None
+
+
 class SqlPlayTicketRepository(_Repo):
     async def add(self, ticket: PlayTicket) -> PlayTicket:
         self._s.add(ticket)
@@ -131,6 +156,9 @@ class SqlCharacterRepository(_Repo):
         """Posição por EXP no servidor: 1 + quantos têm mais (empate fica na mesma posição)."""
         where = [*self._ranked(server_id), Character.total_gp > total_gp]
         return int(await self._s.scalar(select(func.count()).select_from(Character).where(*where)) or 0) + 1
+
+    async def ranked_characters(self, server_id: int) -> list[Character]:
+        return list(await self._s.scalars(select(Character).where(*self._ranked(server_id)).order_by(Character.id)))  # type: ignore[arg-type]
 
     async def strongest(self, server_id: int, limit: int) -> list[Character]:
         """Os ``limit`` de maior poder (``fighting_capacity`` gravado na saída) do servidor."""
@@ -373,6 +401,20 @@ class SqlArenaRepository(_Repo):
         if below is not None:
             query = query.where(score < below)
         query = query.order_by(score.desc(), Arena.character_id).limit(limit)  # type: ignore[attr-defined]
+        return list(await self._s.scalars(query))
+
+    async def pet_week_logs(self, server_id: int, start: datetime, end: datetime) -> list[ChallengeLog]:
+        """All scored Sylph Arena attacks in the week, not just the UI's last ten."""
+        log: Any = ChallengeLog
+        query = (
+            select(log)
+            .join(Character, Character.id == log.character_id)
+            .where(
+                Character.server_id == server_id, log.kind == 1, log.is_attack.is_(True),
+                log.created_at >= start, log.created_at <= end,
+            )
+            .order_by(log.created_at, log.id)
+        )
         return list(await self._s.scalars(query))
 
     async def logs(self, character_id: int, kind: int, limit: int) -> list[ChallengeLog]:

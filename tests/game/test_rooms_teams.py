@@ -1,6 +1,6 @@
 """Registros de salas e times, sem sessão nem overlay."""
 
-from wartune_server.game.rooms import CLOSED, OPEN, Rooms
+from wartune_server.game.rooms import CLOSED, OPEN, PVP, Rooms
 from wartune_server.game.teams import TEAM_MAX, Teams
 
 
@@ -55,3 +55,47 @@ def test_saida_limpa_convites_nos_dois_sentidos():
     assert teams.leave(2) is not None  # 2 sai e o time com 1 acaba
     assert teams.of(1) is None and not teams.has_invite(3, 2)
     assert teams.invite(1, 3)  # 3 continua convidável
+
+
+
+def test_dungeon_companions_are_ready_and_ephemeral():
+    rooms = Rooms()
+    room = rooms.create(1, 2, "")
+    pid = rooms.add_companion(room, {"nickName": "Companion"})
+    assert pid is not None and pid in room.ready and pid not in room.rewarded
+    assert room.companions[pid]["userId"] == pid
+    assert not rooms.hand_over(room, pid)
+    assert rooms.add_companion(room, {}) is None
+    rooms.leave(pid)
+    assert pid not in room.companions and pid not in room.ready
+    other = rooms.add_companion(room, {})
+    assert other != pid
+    rooms.leave(1)
+    assert rooms.of(other) is None
+    pvp = rooms.create(2, 4, "", PVP)
+    assert rooms.add_companion(pvp, {}) is None
+
+
+def test_team_login_initializes_returning_client(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from wartune_server.game.handlers import team as handler
+
+    teams = Teams()
+    assert teams.invite(1, 2)
+    assert teams.accept(2, 1) is not None
+    # Simulate restored persistent party state and a fresh client session.
+    restored = Teams()
+    restored.restore(teams.dump())
+    returning = SimpleNamespace(player_id=1, send=Mock())
+    other = SimpleNamespace(player_id=2, send=Mock())
+    returning.ctx = SimpleNamespace(teams=restored, online={1: returning, 2: other})
+    info = object()
+    monkeypatch.setattr(handler, "_info", lambda session, party: info)
+
+    handler.login(returning)
+
+    returning.send.assert_called_once_with(handler.S_CREATE, info)
+    other.send.assert_called_once_with(handler.S_INFO, info)
+    assert restored.of(1).members == [1, 2]

@@ -237,7 +237,7 @@ async def challenge(s: GameSession, msg: pb.PlayerChallengeMsg) -> None:
         _cool(s, A.COLOSSEUM)
         return
     arena.challenge_count += 1
-    arena.cool_until = A.cool_until(now, A.COLOSSEUM_COOL)
+    arena.cool_until = A.cool_until(now, 0 if free_cool(s, snap) else A.COLOSSEUM_COOL)
     hero = player_hero(s, A.colosseum_spec([], []), camp=806)  # cartas da arena (systems.CAMP_ARENA)
     if other is not None:
         soldiers: list[dict[str, Any]] = []
@@ -292,7 +292,7 @@ async def _colosseum_over(
         new_theirs = next((r.rank for r in ranks if r.character_id == target), theirs)
         arena.win_streak = arena.win_streak + 1 if won else 0
         # a espera conta do fim (só turco: meydan_okuma #29, 600)
-        arena.cool_until = A.cool_until(now, A.COLOSSEUM_COOL)
+        arena.cool_until = A.cool_until(now, 0 if free_cool(s, snap) else A.COLOSSEUM_COOL)
         gp, world, rested = rules.exp_bonus(
             snap.character, s.ctx.world.settings, A.battle_gp(snap.character.grades, won)
         )
@@ -574,6 +574,16 @@ async def _pet_info(s: GameSession) -> None:
             userId=me, tarUserId=log.target_id, tarNickName=log.target_name, result=WON if log.won else LOST
         )
         entry.isAttack, entry.logDate, entry.score = log.is_attack, b.fmt_time(log.created_at), log.rank
+        # The English client unconditionally reads challengeLog.tarPets.petInfo.
+        # Historical formations are not stored, so use the current opponent team when available.
+        if A.is_robot(log.target_id):
+            entry.tarPets.CopyFrom(A.pet_robot_info(A.Robot(log.target_id, A.PET_ROBOT_GRADE), s.ctx.templates))
+        else:
+            other = await _snapshot(s, log.target_id)
+            if other is not None and other.arena is not None:
+                entry.tarPets.CopyFrom(_pet_player(other, 0))
+            else:
+                entry.tarPets.CopyFrom(pb.PlayerPetMsg(userId=log.target_id, nickName=log.target_name))
     s.send(S_PET_LIST, b.complete(msg))
 
 
@@ -622,12 +632,12 @@ async def challenge_pet(s: GameSession, msg: pb.PlayerChallengeMsg) -> None:
         return
     me, cfg, t = s.player_id, s.ctx.world.settings.get("fairy_battle"), s.ctx.templates
     units = [
-        A.pet_unit(p.template, p.grade, p.quality, i + 1, 1, p.slot + 1, me, p.id, t, p.skills, cfg)
+        A.owned_pet_unit(snap, p, i + 1, 1, p.slot + 1, me, t, cfg)
         for i, p in enumerate(mine)
     ]
     if other is not None and other.arena is not None:
         theirs = [
-            A.pet_unit(p.template, p.grade, p.quality, len(units) + i + 1, 2, i + 3, 0, 0, t, p.skills, cfg)
+            A.owned_pet_unit(other, p, len(units) + i + 1, 2, i + 3, 0, t, cfg)
             for i, p in enumerate(A.formation(other.arena, other))
         ]
         name = other.character.nickname or ""
@@ -636,7 +646,7 @@ async def challenge_pet(s: GameSession, msg: pb.PlayerChallengeMsg) -> None:
         name = A.Robot(target, A.PET_ROBOT_GRADE).name
     spec = A.pet_spec(units, theirs)
     arena.pet_count += 1  # o gasto só depois de montar a luta: um erro antes não come a tentativa
-    arena.pet_cool_until = A.cool_until(now, A.PET_COOL)
+    arena.pet_cool_until = A.cool_until(now, 0 if free_cool(s, snap) else A.PET_COOL)
     # atividade "Sylph Arena" (tipo 110): participar conta, ganhando ou não; (só turco: peri_turnuvasi #4-#6) na
     # entrada, com o 4476 e o 4426 entre o 140 e o 157
     counted = ev.count(snap, s.ctx.events, ev.PET_CHALLENGE, now)
@@ -661,7 +671,7 @@ async def _pet_over(s: GameSession, won: bool, target: int, name: str) -> None:
     fairy = A.FAIRY | dict(s.ctx.world.settings.get("fairy_battle") or {})
     delta = int(fairy["win_score"]) if won else -int(fairy["lose_score"])
     arena.pet_score = max(0, arena.pet_score + delta)
-    arena.pet_cool_until = A.cool_until(now, A.PET_COOL)
+    arena.pet_cool_until = A.cool_until(now, 0 if free_cool(s, snap) else A.PET_COOL)
     me, c = snap.character.id, snap.character
     logs = [ChallengeLog(me, A.PETS, now, target, name, True, won, delta)]
     if not A.is_robot(target):  # só o histórico do atacado muda; os pontos dele não (não observado)
@@ -683,6 +693,9 @@ async def _pet_over(s: GameSession, won: bool, target: int, name: str) -> None:
     # (só turco: peri_turnuvasi #53) {keys "pet", keyData 1, changeTime} entre o 112 e o 140
     s.send(S_CLICK_ADD, pb.ClickDatasRspMsg(info=[click_info(clicked)]))
     s.send(S_MAP_SYNC, map_sync(s, ARMY_IDLE))
+    from .events import refresh_sylph_titles
+
+    await refresh_sylph_titles(s, notify=True)
     if delta:
         text = f"Points  {delta:+d}"  # (só turco: "Puan  +5"; "Points" por dedução)
         s.send(S_CHAT, pb.ChatChannelMsg(channel=3, encodeMsg=text))
@@ -796,8 +809,8 @@ async def match_state(s: GameSession, _: object) -> None:
 
 def push_match(s: GameSession) -> None:
     """No relógio (20008): o 4201 vai sozinho a todos quando a janela abre ou fecha (oficial_20261023-153200-1
-    #2231, nível 12). O primeiro tique só guarda o estado."""
+    #2231, nível 12). O primeiro tique também sincroniza o estado."""
     now_open = A.match_open(s.ctx.world.settings, s.ctx.clock.now())
-    if s.match_open is not None and now_open != s.match_open:
+    if now_open != s.match_open:
         s.send(S_MATCH, b.complete(pb.MatchStateMsg(matchState=now_open)))
     s.match_open = now_open

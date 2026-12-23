@@ -14,7 +14,7 @@ from urllib.parse import quote_from_bytes
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from tests.conftest import Portal
+from tests.conftest import Portal, prepare_game_database, prepared_game_templates
 from tests.test_end_to_end import EVENTS, FakeFlashClient
 from wartune_server.app import GameServerApp, build_services
 from wartune_server.config import Settings
@@ -43,20 +43,45 @@ class Game:
         me = next(h for h in prepare.heros if h.userId == self.user_id)
         self.client.send(10007, pb.LoadOverMsg(armyId=self.user_id, battleId=prepare.battleId))
         got: list[Packet] = []
-        while not any(p.code == 4103 for p in got):
+        deadline = asyncio.get_running_loop().time() + 120
+        while asyncio.get_running_loop().time() < deadline:
             self.client.send(10008, pb.UseSkillMsg(battleId=prepare.battleId, heroId=me.livingId, skillId=skill))
-            got += await self.idle(0.05)
-        return got
+            batch = await self.idle(0.05)
+            got.extend(batch)
+            if any(p.code == 4103 for p in batch):
+                return got
+            if len(got) > 20000:
+                break
+        session = self.server.online.get(self.user_id)
+        battle = session.battle if session is not None else None
+        units = [(u.living_id, u.side, u.hp, u.turn) for u in battle.units] if battle is not None else []
+        raise AssertionError(
+            f"Battle {prepare.battleId} did not finish: {len(got)} packets; "
+            f"frame={battle.frame if battle is not None else None}; units(id, side, hp, turn)={units}; "
+            f"last opcodes={[p.code for p in got[-20:]]}"
+        )
 
     async def idle(self, seconds: float = 0.15) -> list[Packet]:
         """Tudo que chegar até o servidor ficar ``seconds`` sem mandar nada."""
+        # Opt-in benchmark: shorten only the default quiet window, not explicit timing waits.
+        if seconds == 0.15 and (override := os.environ.get("WARTUNE_TEST_IDLE_SECONDS")):
+            seconds = float(override)
+            if not 0.01 <= seconds <= 0.15:
+                raise ValueError("WARTUNE_TEST_IDLE_SECONDS must be between 0.01 and 0.15")
         got: list[Packet] = []
         c = self.client
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(15, seconds * 4)
         while True:
             while (p := c.decoder.next_packet()) is not None:
                 got.append(p)
+                if len(got) > 10000:
+                    raise AssertionError(f"Packet stream did not become idle: {len(got)} packets")
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise AssertionError(f"Packet stream did not become idle: {len(got)} packets")
             try:
-                data = await asyncio.wait_for(c.reader.read(65536), seconds)
+                data = await asyncio.wait_for(c.reader.read(65536), min(seconds, remaining))
             except TimeoutError:
                 return got
             assert data, "conexão fechada"
@@ -65,7 +90,8 @@ class Game:
 
 @asynccontextmanager
 async def logged_in(
-    tmp_path: Path, novice: int, job_icon: int = 6, clock: Clock | None = None, timezone: str = "UTC"
+    tmp_path: Path, novice: int, job_icon: int = 6, clock: Clock | None = None, timezone: str = "UTC",
+    gm_secret: str | None = None,
 ) -> AsyncIterator[Game]:
     """Servidor no ar e a conta "maga" logada. ``game.join("outro")`` loga mais um jogador."""
     settings = Settings(
@@ -74,10 +100,14 @@ async def logged_in(
         log_dir=tmp_path / "logs",
         skip_tutorial=False,
         game_timezone=timezone,
+        gm_secret=gm_secret,
         events_file=EVENTS,
         _env_file=None,  # type: ignore[call-arg]
     )
-    services = await build_services(settings, clock)
+    await prepare_game_database(tmp_path / "game.db", settings.templates_file)
+    services = await build_services(
+        settings, clock, template_catalog=await prepared_game_templates(tmp_path / "game.db")
+    )
     portal = Portal(lambda: SqlAlchemyUnitOfWork(services.database.sessions))
     server = GameServerApp(settings, services)
     tcp = await start_tcp(server.acceptor, "127.0.0.1", 0)
@@ -123,4 +153,8 @@ async def logged_in(
         await http.close()
         tcp.close()
         server.acceptor.close_all()
-        await services.database.dispose()
+        try:
+            await asyncio.wait_for(server.acceptor.wait_closed(), timeout=10)
+            await tcp.wait_closed()
+        finally:
+            await services.database.dispose()

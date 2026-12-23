@@ -33,8 +33,8 @@ WOLVES_1011 = (101102, 101103, 101105, 101106, 101109)  # o 101109 fecha o grupo
 WOLVES_1021 = (102102, 102103, 102105, 102106)  # o 102106 traz o param4 que libera o chefe 102109
 # (visto) inglesa #1096-#1107, sem o 20 do 5038. O 4152 e o 83 do fim são a devoção do leed 4: o personagem do teste
 # não passou pela saída do tutorial, onde a inglesa ganhou o leed 4 do dia (#521)
-END = [4382, 3, 137, 4151, 83, 135, 4165, 150, 150, 140, 4152, 83]
-END_COM_70 = [4382, 3, 137, 4151, 83, 135, 112, 4165, 150, 150, 140, 4152, 83]  # com a 70: o 112 entre o 135 e o 4165
+END = [4382, 3, 137, 4151, 83, 4165, 150, 150, 140, 4152, 83, 135]
+END_COM_70 = [4382, 3, 137, 4151, 83, 112, 4165, 150, 150, 140, 4152, 83, 135]  # cards arrive after the result packets
 CARD = [115, 4476, *[4484] * 9, 26, 83]  # resposta do 5122 (inglesa #1111-#1123); o 134 vem no 5180
 WORG_TOOTH, LUCK_STONE = 2100001, 2040101  # drops dos lobos do 1021
 
@@ -60,6 +60,10 @@ class Sure:
     def randint(low: int, high: int) -> int:
         return low
 
+    @staticmethod
+    def uniform(low: float, high: float) -> float:
+        return low
+
     @classmethod
     def choices(cls, population: list[Any], weights: list[int] | None = None) -> list[Any]:
         return [next((p for p in population if p[0] == cls.outcome), population[0])]
@@ -75,6 +79,7 @@ def fast_battles(monkeypatch: pytest.MonkeyPatch) -> None:
     teste é nível 1 sem tropa (na inglesa #893 ele chega aos lobos no nível 6 com duas pilhas de Lancers)."""
     monkeypatch.setattr(battle_mod, "FRAME_SECONDS", 0.001)
     monkeypatch.setattr(handlers, "random", Sure)
+    monkeypatch.setattr(handlers, "CARD_DISPLAY_DELAY", 0.25)
     monkeypatch.setattr(battle_mod.Battle, "_floor_hp", _undying)
 
 
@@ -89,7 +94,10 @@ async def enter(g: Game, campaign_id: int = 1001) -> list[Packet]:
 
 async def back_to_map(g: Game) -> list[Packet]:
     g.client.send(5035, pb.LoginStateMsg(state=4))  # o cliente volta da cena da luta
-    return await g.idle()
+    got = await g.idle()
+    if 137 in codes(got) and 135 not in codes(got):
+        got += await g.idle(0.5)
+    return got
 
 
 async def battle(g: Game, camp: int) -> list[Packet]:
@@ -244,6 +252,36 @@ async def test_pandora_pede_confirmacao_e_da_buff_uma_vez(tmp_path: Path) -> Non
         assert await g.idle() == []  # nó já DONE: sem segunda caixa
 
 
+async def test_pandora_combat_bonuses_apply_at_every_battle(tmp_path: Path) -> None:
+    async with logged_in(tmp_path, novice=25500) as g:
+        await enter(g)
+        s = g.server.online.get(g.user_id)
+        assert s is not None and s.campaign is not None
+        c = s.campaign
+        spec = c.battle(101102)
+        assert spec is not None
+        s.hero_sp = 12
+        base = handlers.player_hero(s, spec)
+        c.buffs = [1101, 1201, 1301, 1401, 1701, 1701]
+        for _ in range(2):
+            hero = handlers.player_hero(s, spec)
+            assert hero.msg.sp == 62
+            assert hero.stats["PhyAttack"] == base.stats["PhyAttack"] + 100
+            assert hero.stats["MagicAttack"] == base.stats["MagicAttack"] + 100
+            assert hero.stats["PhyDefence"] == base.stats["PhyDefence"] + 80
+            assert hero.stats["MagicDefence"] == base.stats["MagicDefence"] + 80
+            assert s.hero_sp == 12
+        c.buffs = [1702, 1101, 2101]
+        s.hero_sp = 35
+        hero = handlers.player_hero(s, spec)
+        assert hero.msg.sp == 100
+        assert hero.stats["PhyAttack"] == base.stats["PhyAttack"]
+        c.buffs.clear()
+        hero = handlers.player_hero(s, spec)
+        assert hero.msg.sp == 35
+        assert hero.stats == base.stats
+
+
 async def test_bau_de_ouro_da_500_uma_vez_e_grava(tmp_path: Path) -> None:
     async with logged_in(tmp_path, novice=25500) as g:
         await enter(g)
@@ -310,6 +348,24 @@ async def test_5180_depois_do_tutorial_recria_a_cidade_do_ceu(tmp_path: Path) ->
         assert codes(await g.idle()) == [134, 4595]
 
 
+async def test_5180_challenge_again_enters_next_stage_without_city(tmp_path: Path) -> None:
+    async with logged_in(tmp_path, novice=33000) as g:
+        await play_1011(g)
+        await take(g, 2)
+        s = g.server.online.get(g.user_id)
+        assert s is not None and s.snapshot is not None and s.campaign is not None
+        old = s.campaign
+        before = s.snapshot.character.weary
+        assert before >= 20
+        g.client.send(5180, pb.CampaignReqMsg(paraInt1=2))
+        got = await g.idle()
+        assert codes(got) == [125, 140, 21, 127, 130, 143, 3, 83]
+        assert pb.RoomCreatedMsg.FromString(got[0].body).room.campaignId == 1021
+        assert s.campaign is not None and s.campaign is not old and not s.campaign.finished
+        assert s.snapshot.character.weary == before - 20
+        assert (await g.server.services.characters.snapshot(g.user_id)).character.weary == before - 20
+
+
 async def test_5122_so_vira_carta_depois_do_fim(tmp_path: Path) -> None:
     async with logged_in(tmp_path, novice=25500) as g:
         await enter(g)
@@ -374,7 +430,8 @@ async def test_grupo_de_1021_libera_o_chefe_e_fecha_a_masmorra(tmp_path: Path) -
         last = await battle(g, WOLVES_1021[-1])
         # drop (83), aviso, DISAPPEARD, FLICKER, chefe novo; desvio: o oficial (#1408-#1422) solta antes do 128 do lobo
         # e manda o 128 do chefe depois do 4382 (docs/salas-campanha.md)
-        assert codes(last)[-6:] == [83, 126, 143, 143, 128, 4382]
+        assert codes(last)[-6:] == [143, 128, 126, 143, 128, 4382]
+        assert pb.CampaignNodeUpdateMsg.FromString(last[-5].body).nodeState == DONE
         movies = [pb.PlayerMovieMsg.FromString(p.body) for p in last if p.code == 143]
         assert [(m.movieType, m.targetId) for m in movies] == [("DISAPPEARD", 14074), ("FLICKER", 14073)]
         notice = next(p.body for p in last if p.code == 126)
@@ -383,7 +440,7 @@ async def test_grupo_de_1021_libera_o_chefe_e_fecha_a_masmorra(tmp_path: Path) -
         characters = g.server.services.characters
         strategy = (await characters.snapshot(g.user_id)).character.strategy
         boss = await battle(g, 102109)
-        assert codes(boss)[-len(END) + 2 :] == END[:-2]  # a devoção do leed 4 já saiu no fim do 1011
+        assert codes(boss)[-len(END) + 2 :] == END[:-3] + [135]  # a devoção do leed 4 já saiu no fim do 1011
         # o Daru são as tropas perdidas (inglesa #1466-#1509: 88 mortos, 88 de Daru); sem tropa, nada
         assert (await characters.snapshot(g.user_id)).character.strategy == strategy
         assert codes(await take(g, 1)) == CARD  # a carta do 1021 é outra, uma também
@@ -475,7 +532,7 @@ async def test_missoes_70_80_90_fecham_jogando_a_1001_do_comeco_ao_fim(tmp_path:
                 assert codes(chest) == [115, 4476, *[4484] * 9, 111, 83]  # inglesa #2924-#2939
                 assert pb.ChatChannelMsg.FromString(chest[12].body).encodeMsg == "Received: Lvl. 1 Luck Stone x1"
                 g.client.send(5129, pb.CampaignReqMsg(paraString1=report.signId))
-                assert await g.idle() == []  # já pego
+                assert not [p for p in await g.idle() if p.code not in (4122,)]  # já pego; patrulha independente
         assert totals == [2, 4, 7, 10]
         [(pos, count)] = await tooth_piles(g)
         assert count == 10 and stacks == {pos}  # os 115 reusam a posição da pilha

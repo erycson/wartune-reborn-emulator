@@ -66,21 +66,60 @@ def _of_type(msg: pb.RoomReqMsg, rooms: list[Room]) -> list[Room]:
     return [r for r in rooms if r.type == msg.roomType]
 
 
+def companion_room_player(room: Room, pid: int) -> pb.RoomPlayerMsg:
+    from ..builders.login import complete
+
+    hero = room.companions[pid]
+    return complete(pb.RoomPlayerMsg(
+        heroId=pid, playerId=pid, armyId=pid, grades=hero["grade"],
+        nickName=hero["nickName"], templateId=hero["tempId"],
+        arm=hero.get("slotAvata", ""), cloth=hero.get("clothAvate", ""),
+        fightingCapacity=hero.get("fightCapacity", 0), campaignId=room.campaign,
+        onlineState=True, roomId=room.id, count=len(room.members),
+        currentRoomIndex=room.seats.index(pid), playerState=READY,
+    ))
+
+
+def _fill_companions(s: GameSession, room: Room) -> None:
+    if room.type != PVE or s.ctx.world.settings.get("dungeon_companions") is not True:
+        return
+    if s.snapshot is None or s.snapshot.leader is None:
+        return
+    from ..arena import copy_hero
+    from ..participants import companion_snapshots
+
+    owner_pos = s.snapshot.leader.fight_pos
+    # TeamSortFrame displays only positions 1, 3, 4, 6, 7 and 9.
+    free = [pos for pos in (4, 7, 1, 3, 6, 9) if pos != owner_pos]
+    for pos, snap in zip(free, companion_snapshots(
+        s.snapshot, s.ctx.templates, s.ctx.clock.now(), room.capacity - 1,
+        seed=f"dungeon:{s.player_id}:{room.id}",
+    )):
+        hero = copy_hero(snap, s.ctx.templates, s.ctx.clock.now()) | {"userPics": snap.character.job}
+        pid = s.ctx.rooms.add_companion(room, hero, snap)
+        if pid is None:
+            break
+        room.positions[pid] = pos
+
+
 def _members_msg(s: GameSession, room: Room) -> pb.RoomPlayerListMsg:
     out = pb.RoomPlayerListMsg()
     for index, pid in enumerate(room.seats):
         other = s.ctx.online.get(pid) if pid > 0 else None
-        if other is None or other.snapshot is None or other.snapshot.leader is None:
-            continue  # offline some da lista; a sessão dele já saiu pelo on_disconnect
-        snap = other.snapshot
-        entry = space.room_player(
-            snap,
-            s.ctx.templates,
-            other.space_pos or (0, 0),
-            room.campaign,
-            s.ctx.clock.now(),
-            cloth=rules.cloth_avatar(snap, s.ctx.templates),
-        )
+        if pid in room.companions:
+            entry = companion_room_player(room, pid)
+        elif other is not None and other.snapshot is not None and other.snapshot.leader is not None:
+            snap = other.snapshot
+            entry = space.room_player(
+                snap,
+                s.ctx.templates,
+                other.space_pos or (0, 0),
+                room.campaign,
+                s.ctx.clock.now(),
+                cloth=rules.cloth_avatar(snap, s.ctx.templates),
+            )
+        else:
+            continue
         entry.roomId, entry.count, entry.currentRoomIndex, entry.playerState = (
             room.id,
             len(room.members),
@@ -124,6 +163,45 @@ def _sync(s: GameSession, room: Room) -> None:
             other.send(S_PLACE, place)
             other.send(S_EDIT, edit)
             other.send(S_MEMBERS, members)
+
+
+def return_from_campaign(s: GameSession, room: Room) -> None:
+    """Rebuild the waiting-room model after 134, retaining the selected dungeon and party."""
+    from .army import S_TEAM_POS, team_pos
+
+    room.returned_from_campaign.add(s.player_id)
+
+    # Other real members may still be dismissing their reward screens.
+    # Only reset the room when the last real member has returned.
+    if not any(other.campaign is not None and other.campaign.run is not None
+               for pid in room.members if (other := s.ctx.online.get(pid)) is not None):
+        room.state = IN_USE
+        room.ready = set(room.companions)
+        room.rewarded.clear()
+        room.encounters.cancel()
+        room.companion_map = None
+        room.companion_moves.clear()
+        room.companion_objectives.clear()
+        room.companion_visited.clear()
+        room.companion_retry_at.clear()
+        room.companion_finalizing = False
+
+    # 12 recreates RoomInfo (owner, capacity, campaign); 17/32/120 alone
+    # cannot reliably recover a room model disposed by the campaign client.
+    for pid in room.members:
+        other = s.ctx.online.get(pid)
+        if other is None or other.campaign is not None:
+            continue
+        other.send(S_ROOM, _room_msg(other, room))
+        other.send(S_PLACE, pb.PlaceStateRspMsg(placeState=room.seats))
+        other.send(S_EDIT, _edit_msg(other, room))
+        other.send(S_MEMBERS, _members_msg(other, room))
+        other.send(S_READY, pb.PlayerReadyRspMsg(readyState=[
+            pb.PlayerreadyrspmsgPlayerReady(playerId=p, readyState=_ready_state(room, p))
+            for p in room.members
+        ]))
+        other.send(S_STATE, pb.RoomStateRspMsg(roomState=room.state))
+        other.send(S_TEAM_POS, team_pos(other))
 
 
 def _master_room(s: GameSession) -> Room | None:
@@ -182,6 +260,7 @@ async def create_room(s: GameSession, msg: pb.RoomReqMsg) -> None:
     room = s.ctx.rooms.create(s.player_id, seats, msg.password, msg.roomType)
     if room.type == VEHICLE:
         room.campaign = vh.CAMPAIGN  # a sala de veículo só leva à batalha de tanques
+    _fill_companions(s, room)
     s.send(S_ROOM, _room_msg(s, room))
     _sync(s, room)
     if room.type == PVE:
@@ -395,9 +474,46 @@ async def invite(s: GameSession, msg: pb.RoomReqMsg) -> None:
     s.send(S_ALERT, pb.ChatChannelMsg(channel=7, encodeMsg="Invitation sent."))
 
 
+def exit_player_room(s: GameSession) -> bool:
+    """Handle explicit room exits, including a campaign map still owned by the room."""
+    room = s.ctx.rooms.of(s.player_id)
+    if room is None:
+        return False
+    from .campaign import exit_to_city
+
+    # A master leaving dissolves the room, so every real member still on
+    # its map needs the campaign exit sequence, not just RoomExitRspMsg.
+    affected = room.members if room.master == s.player_id else [s.player_id]
+    active = [
+        other for pid in affected
+        if (other := s.ctx.online.get(pid)) is not None
+        and room.type == PVE and other.campaign is not None
+        and other.campaign.dungeon and other.campaign.run is not None
+    ]
+    returned = [
+        other for pid in affected if pid in room.returned_from_campaign
+        and (other := s.ctx.online.get(pid)) is not None and other.campaign is None
+    ]
+    leave_room(s)
+    for other in returned:
+        space.enter(other)
+    for other in active:
+        if other.battle is not None:
+            other.battle.cancel()
+            other.battle = None
+        exit_to_city(other)
+    return True
+
+
 @router.on(5120)
 async def exit_room(s: GameSession, _: pb.RoomExitMsg) -> None:
-    leave_room(s)
+    from .. import space
+    from .worldboss import leave_boss
+
+    if leave_boss(s):
+        space.enter(s)
+        return
+    exit_player_room(s)
 
 
 @router.on(9504)

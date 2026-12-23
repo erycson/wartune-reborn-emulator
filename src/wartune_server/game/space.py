@@ -42,10 +42,17 @@ def room_player(
             heroId=leader.id,
             playerId=c.id,
             grades=c.grades,
+            geste=c.geste,
             nickName=c.nickname or "",
             templateId=leader.template_id,
             arm=rules.arm_avatar(snap, templates),
             cloth=cloth,
+            wing=rules.avatar(snap, templates, rules.WING),
+            hat=rules.avatar(snap, templates, rules.HAT),
+            fashionArm=rules.avatar(snap, templates, rules.FASHION_ARM),
+            fashionCloth=rules.avatar(snap, templates, rules.FASHION_CLOTH),
+            hide=leader.hide_fashion,
+            appellid=c.appell_id,
             armyId=c.id,
             fightingCapacity=rules.leader_stats(snap, templates, now).fighting_capacity,
             curPosX=pos[0],
@@ -116,11 +123,18 @@ def present(s: GameSession, announce: bool = True) -> None:
 
 
 def back(s: GameSession) -> None:
-    """8688: o jogador pediu para ir à cidade do céu; o 4606 troca a cena."""
-    if s.space_pos is None:
-        enter(s, S_RETURN)
-    else:
-        s.send(S_RETURN, pb.RoomEnterMsg(result=1, player=[member(s)]))
+    """Rebuild the Sky City model before forcing the client to return to it."""
+    if s.snapshot is None or s.snapshot.character.novice_process < POST_TUTORIAL:
+        return
+
+    known = s.space_pos is not None
+    # Room creation can dispose SpaceManager.model even if the server still
+    # has a space position. The 4606 handler reads that model without setup.
+    # Send 4595 first; unlike 4606 it initializes the model, but may not switch
+    # scenes (e.g. from the castle). Then send 4606 to force the scene switch.
+    enter(s, S_CREATE, show=False)
+    s.send(S_RETURN, pb.RoomEnterMsg(result=1, player=[member(s)]))
+    present(s, announce=not known)
 
 
 def move(s: GameSession, path: list[tuple[int, int]]) -> None:
@@ -149,16 +163,9 @@ def refresh_look(s: GameSession) -> None:
 
 def _look(s: GameSession) -> pb.HeroEquUpdatedMsg:
     assert s.snapshot is not None
-    snap, templates = s.snapshot, s.ctx.templates
-    return b.complete(
-        pb.HeroEquUpdatedMsg(
-            playerId=s.player_id,
-            armStr=rules.arm_avatar(snap, templates),
-            clothStr=rules.cloth_avatar(snap, templates),
-            hide=False,
-            appellId=0,
-        )
-    )
+    from .handlers.fashion import appearance  # local import avoids the handler/space import cycle
+
+    return b.complete(appearance(s, s.snapshot))
 
 
 def leave(s: GameSession) -> None:

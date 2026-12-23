@@ -18,7 +18,7 @@ from ..campaign import PET_ISLANDS, CampaignMap
 from ..router import router
 from ..session import GameSession
 from .campaign import ARMY_IDLE, leave_quarry, map_sync
-from .room import leave_room
+from .room import exit_player_room
 
 MAX_PATH = 16  # o cliente manda no máximo ~7 passos; o resto é repassado a todos, então corta
 MAX_USERS = 50  # 8701: jogadores por pedido
@@ -118,13 +118,16 @@ async def _transfer(s: GameSession, node: Row) -> None:
     enter_pet_island(s, target)
 
 
-def enter_pet_island(s: GameSession, map_id: int) -> None:
+def enter_pet_island(s: GameSession, map_id: int, pos: tuple[int, int] | None = None) -> None:
     """Ilha dos pets como no oficial (só turco: peri_adasi_tp #3-#8): 140, 125, 21; o 127 e a patrulha dos pets
     selvagens (4122) saem no 5035 da cena carregada (``campaign.client_state``). Mapa por sessão com os nós da
     captura (#8). Sai pelo botão de sair (5025) ou indo ao space (8688).
     """
     data = pet_island()["maps"][str(map_id)]
-    s.campaign = CampaignMap(map_id, {n["campDataId"]: dict(n) for n in data["nodes"]}, tuple(data["start"]))
+    s.campaign = CampaignMap(
+        map_id, {n["campDataId"]: dict(n) for n in data["nodes"]},
+        pos if pos is not None else tuple(data["start"]),
+    )
     space.leave(s)  # some da cidade do céu dos outros enquanto está na ilha
     s.send(S_MAP_SYNC, map_sync(s, ARMY_IDLE))
     room = pb.RoomCreatedMsg(createdType=ROOM_ENTER)
@@ -163,20 +166,33 @@ async def leave_pet_island(s: GameSession, msg: pb.RoomExitMsg) -> None:
 
     if await leave_maze(s):
         return
-    if s.ctx.rooms.of(s.player_id) is not None:
-        leave_room(s)
+    from .worldboss import leave_boss  # worldboss importa space
+
+    if leave_boss(s):
+        space.enter(s)
+        return
+    if exit_player_room(s):
         return
     from .altar import leave as leave_altar  # altar importa space
     from .guildwar import leave_war  # guildwar importa space
     from .hangup import leave_room as leave_hook  # hangup importa space
     from .warfield import leave_field  # warfield importa space
     from .wedding import leave as leave_wedding  # wedding importa space
-    from .worldboss import leave_boss  # worldboss importa space
-
-    if leave_boss(s) or leave_altar(s) or leave_wedding(s) or leave_field(s) or leave_war(s) or leave_quarry(s):
+    if leave_altar(s) or leave_wedding(s):
+        return
+    if leave_field(s):
+        space.enter(s)
+        return
+    if leave_war(s) or leave_quarry(s):
         return
     if await leave_hook(s):
         return
+
+    if s.campaign is not None and s.campaign.dungeon:
+        from .campaign import exit_to_city
+        exit_to_city(s)
+        return
+    
     s.log.info("5025 sem ilha dos pets nem sala", mapa=s.campaign and s.campaign.map_id)
 
 
@@ -202,8 +218,11 @@ def _start_collect(s: GameSession, node: Row) -> bool:
     que no fim manda o 8733 (``SocketSendManager.sendSpaceCollectOver``)."""
     from . import offer  # offer importa player, que importa este módulo
 
+    if node["Param3"].split(",")[0] != COLLECT_NODE:
+        return False
+
     item = int(node.get("Param4") or 0)
-    if node["Param3"].split(",")[0] != COLLECT_NODE or not item or not offer.ring_collects(s, item):
+    if not item or not offer.ring_collects(s, item):
         return False
     s.space_collect = (int(node["Id"]), s.ctx.clock.now())
     s.send(S_MOVIE, pb.PlayerMovieMsg(movieTargetType=0, targetId=int(node["Id"]), movieType="COLLECTION"))

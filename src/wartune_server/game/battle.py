@@ -37,7 +37,7 @@ from google.protobuf.message import Message
 from ..protocol.messages import wartune_pb2 as pb
 from ..services.clock import Clock
 from ..templates.repository import GameTemplates, Row
-from . import taxas
+from . import elemental_forest, taxas
 from .builders.login import fmt_time
 
 log = structlog.get_logger(__name__)
@@ -83,13 +83,19 @@ FIRST_ACTION = 100
 SAME_SIDE_GAP = 12  # entre inícios de ações do mesmo lado
 NEXT_GAP = 9  # depois do fim da animação: troca de lado ou rodada nova
 ORDER_DELAY = 25  # ordem recebida -> golpe
+QTE_GRACE_SECONDS = 0.25  # network allowance beyond the client timer
+QTE_MIN_SECONDS = 0.35  # client sends success after a 400 ms animation
 END_DELAY = 90  # último golpe -> 154
 COUNTDOWN_MS = 60000
 DAMAGE_HP, DAMAGE_SP = 6, 9  # DamageMsg.damageType: vida (bloodA), fúria (cliente BloodType)
 VICTORY, DEFEAT = 3, 4  # PrepareOverLivingMsg.calcType = SkillTempInfo 3 "Victory!"/4 "Failure!"
 ALL_ENEMIES, SELF = "3", "4"  # SkillTempInfo.AcceptObject
 PASSIVE = "2"  # SkillTempInfo.UseWay: passiva (vira buffer no 157, não se usa)
-MAGIC = "2"  # SkillTempInfo.CountWay: 2 mágico (maga 30000/30711/30811), 1 e 3 físico (visto tutorial_en)
+MAGIC = "2"  # Hero magic; CountWay 1 and 3 are physical.
+TROOP_MAGIC = "4"  # Priest, Angel and Warlock magic attacks (client SkillTempInfos).
+SYLPH_MAGIC = {"10", "12", "18"}  # Magical elemental attacks, including Apollo HP-dependent skills.
+SYLPH_IGNORE_DEFENCE = {"17", "18"}  # Physical/magical following skills explicitly ignore defence.
+HEALING_MAGIC = "7"  # mage support skills: Restoration, Suntoria, Blessed Light
 PLAYER_SIDE = 1
 AUTO = 1  # AttackModeMsg.mode / BattlePrepareMsg.attackModel
 TEAM_POS = (4, 7, 2, 5, 8)  # TODO(inventado) lugares dos outros jogadores no lado 1 (o 157 da captura não decodifica)
@@ -155,6 +161,8 @@ TEMPLATE_STATS = dict(
 # SkillBufferTempInfo.AttackType (nomes dos templates; o cliente só trata 19 como "restrito")
 PATK, PDEF, MATK, MDEF, HP, RAGE, RECEIVED, CRIT, CRIT_DAMAGE = 1, 2, 3, 4, 5, 6, 15, 16, 17
 STUN, CONFUSED, AMNESIA, DEALT, HP_PERCENT, DEALT2, IGNORE_PDEF, IGNORE_MDEF = 19, 38, 39, 20, 33, 40, 28, 29
+RAGE_COST = 11  # redução do custo de fúria (Castinator e talentos)
+HEALING_BOOST = 14  # Healing Empowerment: outgoing healing percentage
 REVIVE = 37  # buffer 103 "Revive" (Sacred Nirvana): volta com ValuePercent % da vida (dedução)
 NO_ACTION = {STUN, 101}  # 101 "昏迷，无法行动" (desmaio, não age)
 STAT_BUFF = {"PhyAttack": PATK, "PhyDefence": PDEF, "MagicAttack": MATK, "MagicDefence": MDEF}
@@ -253,6 +261,10 @@ class Unit:
     element: str = ""  # coluna de resistência do golpe (mascote: PetType -> PET_ELEMENT); "" = sem elemento
     resists: dict[str, int] = field(default_factory=dict)  # FireResi..DarkResi e ReduceResi (guarda/template)
 
+    true_damage: int = 0
+    rage_per_action: int = 0
+    will_destroyer: int = 0
+
     @property
     def alive(self) -> bool:
         return self.hp > 0
@@ -288,6 +300,9 @@ class PlayerHero:
     once: frozenset[int] = frozenset()
     pet: Mapping[str, Any] | None = None
     on_awake: Callable[[int], None] | None = None
+    true_damage: int = 0
+    rage_per_action: int = 0
+    will_destroyer: int = 0
 
     @property
     def attack(self) -> int:
@@ -298,6 +313,15 @@ def is_player_troop(templates: GameTemplates, soldier: Mapping[str, Any]) -> boo
     """Pilha da tropa do jogador na spec: lado 1 e PawnTempInfos.MasterType 1 (os monstros são 101)."""
     row = templates.get("PawnTempInfos", soldier["tempId"]) or {}
     return soldier["side"] == PLAYER_SIDE and row.get("MasterType") == "1"
+
+
+@dataclass(slots=True)
+class QteCast:
+    skill: int
+    enhanced: int
+    started: float
+    deadline: float
+    success: bool = False
 
 
 class Battle:
@@ -328,9 +352,12 @@ class Battle:
         self._paused_at: float | None = None
         self._paused_total = 0.0
         self.loaded = False
+        self._late_player: Any = None
+        self._late_wave_soldiers: list[dict[str, Any]] = []
         self.auto = spec["attackModel"] == AUTO
         self._order: tuple[int, int] | None = None  # (skillId, quadro em que chegou)
         self._order_frame: int | None = None  # quadro da ordem usada no golpe atual do herói
+        self._qte: QteCast | None = None
         self._task: asyncio.Task[None] | None = None
         self.pvp = bool(spec.get("pvp"))
         self._notice: int | None = spec.get("notice")  # quadro do 4361 (só pets)
@@ -343,15 +370,31 @@ class Battle:
         if player is not None and player.pet is not None:
             self.spec = self._with_pet(player, player.pet)
         self.buffs: list[Buff] = []
+        self._rage_procs: dict[int, dict[int, int]] = {}
         self._buff_seq = 0  # bufferId: 1, 2... por batalha (visto #1466 e #1484)
         self.units = self._units(player)
-        self._waves = _shuffled_waves(spec.get("reinforce", []))  # ondas de reforço que faltam
+        self._pending_revives: list[pb.WaitReviveMsg] = []
+        twins = spec.get("symbiosis") or {}
+        for unit in self.units:
+            if unit.living_id not in twins.values():
+                continue
+            immunity = 65999 if unit.living_id == twins["physical_immune"] else 66000
+            for template_id in (65998, immunity):
+                buff = self._apply(unit, unit, template_id)
+                if buff is not None:
+                    buff.turn, buff.see = -1, 1
         self.layer = 1 if spec.get("trial") else 0  # andar da Spire (cliente ``BattleModel.trialLayer``)
-        if self.layer:  # a Spire não sorteia: os andares vão em ordem
+        if self.layer or spec.get("ordered_hero_waves"):
+            # Spire floors and explicitly linked boss forms retain source order.
             self._waves = [[dict(s) for s in w] for w in spec.get("reinforce", [])]
+        else:
+            self._waves = _shuffled_waves(spec.get("reinforce", []))
         self._wave = [u for u in self.units if u.side != PLAYER_SIDE]  # quem conta os turnos do pulo
         # cargas das Spire Runes (skill -> quantas), do ``HeroMsg.trials`` do jogador
         self.trials = {int(t.skillId): int(t.count) for t in player.msg.trials} if player is not None else {}
+        self.rune_items = {int(item.skillTempId): item for item in player.msg.item} if player is not None else {}
+        for item in self.rune_items.values():
+            item.battleId = self.id
         self.player = next((u for u in self.units if u.is_player), None)
         self.wound = self.hurt = 0  # dano causado e sofrido pelo lado do jogador (relatório 137 da masmorra)
         if player is not None and self.player is not None:
@@ -373,7 +416,8 @@ class Battle:
         self._out(code, msg)
         self.viewers = [v for v in self.viewers if not v.gone.is_set()]  # espectador que caiu sai da lista
         for viewer in [*self.joined, *self.viewers]:
-            viewer.send(code, msg)
+            if viewer is not self._late_player:
+                viewer.send(code, msg)
 
     def watch(self, viewer: Any) -> bool:
         """Espectador entra (8985): o 157 com a vida de agora e, se já começou, o 156 (o cliente só anda com ele);
@@ -432,18 +476,45 @@ class Battle:
 
     # -- montagem --------------------------------------------------------------------------
 
-    def _with_army(self, spec: dict[str, Any], player: PlayerHero | None) -> dict[str, Any]:
-        """Troca as pilhas da tropa do jogador gravadas na spec (as da captura) pelas do exército atual.
-        (dedução) só onde a spec já tem pilhas: nas lutas roteirizadas sem tropa os livingIds são outros."""
+
+    def _with_army(
+        self, spec: dict[str, Any], player: PlayerHero | None
+    ) -> dict[str, Any]:
+        """Replace the player's troop stacks while preserving encounter IDs and positions."""
         if player is None or player.army is None:
             return spec
-        mine = [s for s in spec["soldiers"] if is_player_troop(self.templates, s)]
-        if not mine:
+
+        # The friendly soldier entries in the encounter define the
+        # positions and livingIds reserved for the player's army.
+        slots = [
+            s for s in spec["soldiers"]
+            if s["side"] == PLAYER_SIDE
+        ]
+        if not slots:
             return spec
-        others = [s for s in spec["soldiers"] if s not in mine]
+
+        others = [
+            s for s in spec["soldiers"]
+            if s["side"] != PLAYER_SIDE
+        ]
+
+        # Use the player's actual troops, but retain the encounter's
+        # original livingIds and positions.
+        army = [
+            {
+                **unit,
+                "livingId": slot["livingId"],
+                "pos": slot["pos"],
+            }
+            for unit, slot in zip(player.army, slots)
+        ]
+
         if self._player_msg is not None:
-            self._player_msg.pawnTempId = int(player.army[0]["tempId"]) if player.army else 0
-        return spec | {"soldiers": [*player.army, *others]}
+            self._player_msg.pawnTempId = (
+                int(army[0]["tempId"]) if army else 0
+            )
+
+        return spec | {"soldiers": [*army, *others]}
 
     def _with_pet(self, player: PlayerHero, pet: Mapping[str, Any]) -> dict[str, Any]:
         """O mascote entra nos ``pets`` com o primeiro livingId livre; ele e o herói se apontam pelo ``livingId2``
@@ -470,6 +541,9 @@ class Battle:
                     m.livingId, m.side, m.hp, list(m.skillId), player.default_skill, stats, m.maxHp or m.hp, True, m.sp
                 )
             )
+            units[-1].true_damage = player.true_damage
+            units[-1].rage_per_action = player.rage_per_action
+            units[-1].will_destroyer = player.will_destroyer
             # as gemas da guarda (HeroMsg.fireResi..reduceResi); o ReduceResi do dono vale para o mascote dele
             units[-1].resists = {k: v for k in RESIST_KEYS if (v := getattr(m, k[0].lower() + k[1:]))}
             reduce = units[-1].resists.get("ReduceResi", 0)
@@ -506,8 +580,11 @@ class Battle:
         for wave in self._waves:
             res = pb.ArmyResMsg(reinforceCount=len(self._waves) + 1, reinforceType=1)
             entry = res.loadRes.add(armyId=next(_WAVE_IDS))
-            entry.soldierTempId.extend(int(s["tempId"]) for s in wave)
-            entry.soldierSkill.extend(int(k) for s in wave for k in s.get("skillId", []))
+            if self.spec.get("ordered_hero_waves"):
+                entry.heroSkill.extend(int(k) for h in wave for k in h.get("skillId", []))
+            else:
+                entry.soldierTempId.extend(int(s["tempId"]) for s in wave)
+                entry.soldierSkill.extend(int(k) for s in wave for k in s.get("skillId", []))
             self.send(S_LOAD_RES, res)
 
     def _reinforce(self) -> bool:
@@ -525,36 +602,91 @@ class Battle:
             if not self._waves:
                 return False
         wave = self._waves.pop(0)
-        self._wave = [self._soldier(s) for s in wave]
+        if self.spec.get("ordered_hero_waves"):
+            self._wave = [self._npc("heroes", h) for h in wave]
+            # Include the defeated form in kill credit without mutating the
+            # original campaign spec or putting it in a late viewer's active formation.
+            self.spec = self.spec | {"heroes": [*self.spec.get("heroes", []), *wave]}
+            msg = _parse({"side": wave[0]["side"], "hero": wave}, pb.ReinforceMsg())
+        else:
+            self._wave = [self._soldier(s) for s in wave]
+            self._late_wave_soldiers.extend(wave)
+            msg = _parse({"side": wave[0]["side"], "soldiers": wave}, pb.ReinforceMsg())
         self.units += self._wave
-        msg = _parse({"side": wave[0]["side"], "soldiers": wave}, pb.ReinforceMsg())
         if self.layer:  # (cliente) ReinforceHandler: trialLayer = reinforceWave
             self.layer += 1
             msg.reinforceWave = self.layer
         self.send(S_REINFORCE, msg)
         return True
 
-    def join(self, hero: dict[str, Any], viewer: Any) -> bool:
+    def join(self, hero: dict[str, Any], viewer: Any = None, *, position: int = 0) -> bool:
         """Reforço de jogador (8255, 8745): o herói (cópia, ``arena.copy_hero``) entra no lado 1 numa posição livre
         e age a partir da próxima rodada (``_round_order`` relê ``units``). Os de dentro recebem o 72 com o herói
         (cliente ``ReinforceHandler``: ``hero`` vira papel novo); ``viewer`` (quem tem ``send``) recebe o 157 com o
         estado atual e daí o resto da luta. TODO(inventado): nenhuma captura tem o 8255; a ordem (72 para os de
         dentro, 157 para quem chega) e as posições são deduções."""
-        if not self.running or self._skip or not (self._side_alive(True) and self._side_alive(False)):
+        if self._late_player is not None or not self.running or self._skip or not (
+            self._side_alive(True) and self._side_alive(False)
+        ):
             return False
         spec = self.spec
         taken = {u["pos"] for k in ("soldiers", "heroes") for u in spec.get(k, []) if u.get("side") == PLAYER_SIDE}
         if self._player_msg is not None:
             taken.add(self._player_msg.pos)
-        free = [p for p in TEAM_POS if p not in taken]
+        positions = (1, 3, 4, 6, 7, 9) if spec.get("room_formation") else TEAM_POS
+        free = [p for p in positions if p not in taken]
         if not free:
             return False
         used = [u.living_id for u in self.units] + [self.pet_id] + [s["livingId"] for w in self._waves for s in w]
-        hero = hero | {"side": PLAYER_SIDE, "pos": free[0], "livingId": max(used) + 1}
+        if hero.get("userId") and any(h.get("userId") == hero["userId"] for h in spec.get("heroes", [])
+                                    if h.get("side") == PLAYER_SIDE):
+            return False
+        hero = hero | {"side": PLAYER_SIDE, "pos": position if position in free else free[0], "livingId": max(used) + 1}
         spec["heroes"] = [*spec.get("heroes", []), hero]
         self.units.append(self._npc("heroes", hero))
         self.send(S_REINFORCE, _parse({"side": PLAYER_SIDE, "hero": [hero]}, pb.ReinforceMsg()))
-        viewer.send(S_PREPARE, self.prepare_msg())
+        if viewer is not None:
+            viewer.send(S_PREPARE, self.prepare_msg())
+            self.joined.append(viewer)
+        return True
+
+    def attach_player(self, hero: PlayerHero, viewer: Any) -> bool:
+        """Give a human control of a new hero in an already running autonomous battle."""
+        if self.player is not None or not self.running or self._skip or not (
+            self._side_alive(True) and self._side_alive(False)
+        ):
+            return False
+        taken = {u["pos"] for k in ("heroes", "soldiers", "pets") for u in self.spec.get(k, [])
+                 if u.get("side") == PLAYER_SIDE}
+        free = [p for p in (1, 3, 4, 6, 7, 9) if p not in taken]
+        if not free:
+            return False
+        msg = hero.msg
+        msg.pos = msg.pos if msg.pos in free else free[0]
+        msg.livingId = max([u.living_id for u in self.units] +
+                           [u["livingId"] for w in self._waves for u in w]) + 1
+        self._player_msg = msg
+        self.player = Unit(msg.livingId, PLAYER_SIDE, msg.hp, list(msg.skillId), hero.default_skill,
+                           {k: int(hero.stats.get(k, 0)) for k in STATS}, msg.maxHp or msg.hp, True, msg.sp)
+        self.player.true_damage = hero.true_damage
+        self.player.rage_per_action = hero.rage_per_action
+        self.player.will_destroyer = hero.will_destroyer
+        self.player.resists = {k: v for k in RESIST_KEYS if (v := getattr(msg, k[0].lower() + k[1:]))}
+        self.units.append(self.player)
+        self._hero_skills = list(self.player.skills)
+        self._once = set(hero.once)
+        self.rune_items = {int(item.skillTempId): item for item in msg.item}
+        for item in self.rune_items.values():
+            item.battleId = self.id
+        self._passives(self.player, [*msg.skillId, *hero.passives])
+        # Late joining excludes troops and sylphs in this first implementation.
+        msg.pawnTempId = 0
+        msg.livingId2 = 0
+        del msg.changeSkillId[:]
+        self.auto = self.spec["attackModel"] == AUTO
+        self._late_player = viewer
+        self._paused_at = time.monotonic()
+        viewer.send(S_PREPARE, self.prepare_msg(late=True))
         self.joined.append(viewer)
         return True
 
@@ -568,6 +700,12 @@ class Battle:
             if not row.get("BufferIds"):  # alma do dragão (SonType 32/33): só atributo
                 self._property(unit, self.templates.get("SkillPropertyTempInfos", skill) or {})
             for buffer_id in filter(None, row.get("BufferIds", "").split(",")):
+                template = self.templates.get("SkillBufferTempInfos", int(buffer_id), key="Id")
+                if template is not None and int(template["AttackType"]) == RAGE_COST:
+                    found = CHANCE.search(str(row.get("Description", "")))
+                    if found:
+                        self._rage_procs.setdefault(unit.living_id, {})[int(buffer_id)] = int(found.group(1))
+                    continue
                 buff = self._apply(unit, unit, int(buffer_id))
                 if buff is not None:
                     buff.turn, buff.see = -1, 1
@@ -587,15 +725,15 @@ class Battle:
             if unit.is_player and self._player_msg is not None:
                 self._player_msg.maxHp, self._player_msg.hp = unit.max_hp, unit.hp
 
-    def prepare_msg(self) -> pb.BattlePrepareMsg:
+    def prepare_msg(self, *, late: bool = False) -> pb.BattlePrepareMsg:
         spec = self.spec
         msg = pb.BattlePrepareMsg(
             battleId=self.id,
             battleType=spec["battleType"],
             mapTempId=spec["mapTempId"],
-            needAnimation=True,
+            needAnimation=not late,
             side=PLAYER_SIDE,
-            hasAssault=False,
+            hasAssault=late,
             useWay=0,
             attackModel=spec["attackModel"],
             reinforceCount=0,
@@ -606,8 +744,15 @@ class Battle:
         )
         for s in spec["soldiers"]:
             _parse(s, msg.soldiers.add())
+        phase_ids = {u.living_id for u in self._wave} if spec.get("ordered_hero_waves") else None
         for h in spec["heroes"]:
-            _parse(h, msg.heros.add())
+            if phase_ids is not None and h["side"] != PLAYER_SIDE and h["livingId"] not in phase_ids:
+                continue
+            hero_msg = _parse(h, msg.heros.add())
+            if h["livingId"] in (spec.get("symbiosis") or {}).values():
+                hero_msg.buffers.extend(
+                    b.msg(battle_turns=False) for b in self.buffs if b.target == h["livingId"] and b.active
+                )
         for p in spec.get("pets", []):
             _parse(p, msg.pets.add())
         if self._player_msg is not None:
@@ -622,6 +767,27 @@ class Battle:
             hero.hp = hp.get(hero.livingId, hero.hp)
         for pet in msg.pets:
             pet.hp = hp.get(pet.livingId, pet.hp)
+        if late:
+            # Soldier reinforcements are not appended to spec["soldiers"] by
+            # _reinforce; the current wave must be included in a late snapshot.
+            units = {u.living_id: u for u in self.units}
+            for soldier in self._late_wave_soldiers:
+                if soldier["livingId"] not in {x.livingId for x in msg.soldiers}:
+                    wire = _parse(soldier, msg.soldiers.add())
+                    wire.hp = max(0, units[wire.livingId].hp)
+            for hero in [*msg.heros, *msg.pets]:
+                unit = units.get(hero.livingId)
+                if unit is None:
+                    continue
+                hero.sp = unit.sp
+                hero.curturn = unit.turn
+                hero.maxHp = unit.max_hp
+                del hero.buffers[:]
+                for buff in self.buffs:
+                    if buff.active and buff.target == unit.living_id:
+                        wire = hero.buffers.add()
+                        wire.CopyFrom(buff.msg(battle_turns=False))
+                        wire.seeType = 1
         return msg
 
     # -- comandos do cliente ----------------------------------------------------------------
@@ -636,6 +802,12 @@ class Battle:
 
     def load_over(self) -> None:
         self.loaded = True
+        if self._late_player is not None:
+            viewer, self._late_player = self._late_player, None
+            if self._t0 is not None:
+                viewer.send(S_START, pb.BattleStartMsg(frame=self.frame, mainType=self.spec['battleType'], countDown=COUNTDOWN_MS))
+                self._preload_waves()
+            self.resume()
 
     def pause(self) -> None:
         if self._paused_at is None:
@@ -651,11 +823,28 @@ class Battle:
 
     def set_auto(self, auto: bool) -> None:
         self.auto = auto
+        if auto and self._qte is not None:
+            # Do not carry a manual QTE into auto mode or a later turn.
+            if self._order is not None and self._order[0] == self._qte.skill:
+                self._order = None
+            self._qte = None
 
     def finish(self) -> None:
         """Termina já (8727, "encerrar a luta" do torneio de fadas): o resto é resolvido sem 153."""
         self._skip = True
-        self.auto = True
+        self.set_auto(True)
+
+    def use_rune(self, living_id: int, skill_id: int) -> pb.BattleItemMsg | None:
+        """Queue an equipped rune via 10499 and consume one battle-local charge."""
+        p = self.player
+        item = self.rune_items.get(skill_id)
+        if (p is None or living_id != p.living_id or not p.alive or item is None
+                or item.count <= 0 or self._qte is not None or self._order is not None
+                or self.auto or not self._affordable(skill_id)):
+            return None
+        self._order = (skill_id, self.frame)
+        item.count -= 1
+        return item
 
     def use_trial(self, skill_id: int) -> int | None:
         """10507: uma Spire Rune (skill 101-104) vira a próxima ação do herói. Devolve as cargas que sobram, ou
@@ -671,7 +860,7 @@ class Battle:
             target = p if p.hp <= 0 else self.rng.choice(fallen)
             for buffer_id in filter(None, str(row.get("BufferIds", "")).split(",")):
                 self._apply(p, target, int(buffer_id))
-        elif p.hp <= 0:
+        elif p.hp <= 0 or self._qte is not None:
             return None
         else:
             self._order = (skill_id, self.frame)
@@ -681,6 +870,10 @@ class Battle:
     def order(self, living_id: int, skill_id: int) -> None:
         """10008: aceita (75 result 0) ou recusa (result 1) a skill escolhida."""
         p = self.player
+        # The client locks the skill bar until the accepted cast finishes. Ignore
+        # repeated orders rather than replacing an outstanding QTE or its result.
+        if self._qte is not None and p is not None and living_id == p.living_id:
+            return
         ok = (
             p is not None
             and living_id == p.living_id
@@ -690,9 +883,68 @@ class Battle:
         reply = pb.HeroOrderMsg(battleId=self.id, heroIndexId=living_id, skillId=skill_id, result=0 if ok else 1)
         reply.castTime, reply.qteTime = 0, 0
         reply.targetIndexs.extend(targets)
-        self.send(S_ORDER, reply)
         if ok:
             self._order = (skill_id, self.frame)
+            if not self.auto and not self._skip and p is not None and p.alive:
+                row = self.templates.get("SkillTempInfos", skill_id) or {}
+                duration = int(row.get("QTETime") or 0)
+                # Parameter3 has other meanings for non-QTE skills.
+                enhanced = int(row.get("Parameter3") or 0) if duration > 0 else 0
+                variant = self.templates.get("SkillTempInfos", enhanced) if enhanced else None
+                if (
+                    duration > 0
+                    and variant is not None
+                    and enhanced != skill_id
+                    and variant.get("SonType") == row.get("SonType")
+                    and variant.get("MasterType") == "0"
+                    and variant.get("UseWay") == row.get("UseWay")
+                    and self._usable(enhanced)
+                ):
+                    now = time.monotonic()
+                    self._qte = QteCast(skill_id, enhanced, now, now + duration / 1000 + QTE_GRACE_SECONDS)
+                    reply.qteTime = duration
+                    reply.castTime = max(int(ORDER_DELAY * FRAME_SECONDS * 1000), duration)
+        self.send(S_ORDER, reply)
+
+    def qte_success(self) -> bool:
+        """10015: the original client sends only battleId, not the skill or key sequence."""
+        cast = self._qte
+        now = time.monotonic()
+        if (
+            cast is None
+            or cast.success
+            or self.auto
+            or self._skip
+            or self.player is None
+            or not self.player.alive
+            or not cast.started + QTE_MIN_SECONDS <= now <= cast.deadline
+        ):
+            return False
+        cast.success = True
+        log.debug("qte success", battle=self.id, skill=cast.skill, enhanced=cast.enhanced)
+        return True
+
+    async def _resolve_qte(self, skill: int) -> int:
+        """Resolve an already selected manual order, without delaying unrelated actions."""
+        cast = self._qte
+        # A new order queued during another action belongs to the next turn.
+        if cast is None or self._order is not None:
+            return skill
+        if skill != cast.skill:
+            self._qte = None
+            return skill
+        # QteView uses a wall-clock timer, not the paused battle frame clock.
+        while self._qte is cast and not cast.success and not self._skip and time.monotonic() < cast.deadline:
+            await self._tick()
+        if self._qte is not cast:
+            return skill
+        self._qte = None
+        assert self.player is not None
+        if self._has(self.player, {AMNESIA}) or not self._affordable(skill):
+            return self.player.default_skill
+        if cast.success and not self.auto and not self._skip and self._affordable(cast.enhanced):
+            return cast.enhanced
+        return skill
 
     # -- simulação --------------------------------------------------------------------------
 
@@ -705,7 +957,7 @@ class Battle:
             )
 
     async def _until(self, frame: int) -> None:
-        while self.frame < frame and not self._skip:
+        while (self.frame < frame or self._late_player is not None) and not self._skip:
             await self._tick()
 
     async def _run(self) -> None:
@@ -767,12 +1019,35 @@ class Battle:
                 if self._order_frame is not None:
                     due = max(due, self._order_frame + ORDER_DELAY)
                 await self._until(due)
+                self._sync()
+                if not unit.alive or not self._side_alive(True) or not self._side_alive(False):
+                    continue
+                if unit.is_player and self._qte is not None and self._order is None:
+                    skill = await self._resolve_qte(skill)
+                    self._sync()
+                    if not unit.alive or not self._side_alive(False):
+                        continue
+                    if self._has(unit, NO_ACTION):
+                        self._turn_buffs(unit)
+                        continue
+                    # The QTE uses wall time; keep execution on the battle clock when paused.
+                    while self.paused and not self._skip:
+                        await self._tick()
                 start, side, first = self.frame, unit.side, False
                 end = start + self._act(unit, skill)
             self._sync()
+            self._revive_symbiosis()
             if not (self._side_alive(True) and self._side_alive(False)) and not self._reinforce():
                 await self._until(start + END_DELAY)
                 return self._side_alive(True)
+
+    def _revive_symbiosis(self) -> None:
+        # Both twins must die in the same round. The next action carries
+        # the revive message; exact original packet timing is not captured.
+        if (unit := elemental_forest.revive_twin(self.spec, self.units)) is not None:
+            self._pending_revives.append(pb.WaitReviveMsg(
+                battleId=self.id, livingId=unit.living_id, hp=unit.hp, sp=unit.sp,
+            ))
 
     def _sync(self) -> None:
         """A vida compartilhada pode ter caído pelos golpes de outros jogadores enquanto esta luta esperava."""
@@ -819,6 +1094,8 @@ class Battle:
         return next((s for s in self.player.skills if self._affordable(s)), self.player.default_skill)
 
     def _npc_skill(self, unit: Unit) -> int:
+        if (skill := elemental_forest.scripted_skill(self.spec, unit)) is not None and self._usable(skill):
+            return skill
         # rotação da HeroAi, sem as passivas
         for k in range(len(unit.skills)):
             skill = unit.skills[(unit.turn + k) % len(unit.skills)]
@@ -832,22 +1109,34 @@ class Battle:
 
     def _cost(self, skill: int) -> int:
         row = self.templates.get("SkillTempInfos", skill)
-        return int(row["Cost"]) if row else 0
+        cost = int(row["Cost"]) if row else 0
+        if cost < 0 and self.player is not None:
+            percent, flat = self._mods(self.player, {RAGE_COST})
+            cost = -max(0, int(-cost * (100 + percent) / 100) + flat)
+        return cost
 
     def _affordable(self, skill: int) -> bool:
         return self._usable(skill) and self.player_sp + self._cost(skill) >= 0
 
     @staticmethod
     def _heals(row: Mapping[str, str]) -> bool:
-        """Cura: só o Parameter2 e negativo (visto: 40183 da Dinah, P1 0 P2 -50, dano -53 e -51 no aliado)."""
-        return int(row.get("Parameter1") or 0) == 0 and int(row.get("Parameter2") or 0) < 0
+        """Flat legacy heals (Dinah) and MATK-based mage heals (including QTE variants)."""
+        p1, p2 = int(row.get("Parameter1") or 0), int(row.get("Parameter2") or 0)
+        return (p1 == 0 and p2 < 0) or (
+            row.get("CountWay") == HEALING_MAGIC and (p1 < 0 or p2 < 0)
+        )
 
     def _targets(self, unit: Unit, skill: int) -> list[Unit]:
         row = self.templates.get("SkillTempInfos", skill) or {}
         if row.get("AcceptObject") == SELF:
             return [unit]
-        if row and self._heals(row):  # (dedução) o aliado com menos vida proporcional
+        # CountWay 7 distinguishes friendly mage skills from offensive skills that
+        # share AcceptObject=3. Use the same targeting for their enhanced templates.
+        friendly_magic = row.get("CountWay") == HEALING_MAGIC and row.get("SonType") in {"312", "313", "314"}
+        if friendly_magic or self._heals(row):
             allies = [u for u in self.units if u.alive and u.side == unit.side]
+            if friendly_magic and row.get("AcceptObject") == "3":
+                return sorted(allies, key=lambda u: u.living_id)
             return sorted(allies, key=lambda u: (u.hp / max(1, u.max_hp), u.living_id))[:1]
         if self._has(unit, {CONFUSED}):  # (dedução) confuso: qualquer um vivo, até aliado
             others = [u for u in self.units if u.alive and u is not unit]
@@ -882,6 +1171,9 @@ class Battle:
         old = next((b for b in self.buffs if b.target == target.living_id and b.row is row and b.active), None)
         if old is not None:
             old.turn, old.see = turns, 0
+            # Blessed Light's instant rage grant must fire again on a recast.
+            if buffer_id == 31301:
+                self._effect(old, target, AT_ONCE)
             return old
         self._buff_seq += 1
         buff = Buff(self._buff_seq, row, source.living_id, target.living_id, turns)
@@ -898,6 +1190,8 @@ class Battle:
             delta = buff.value + unit.max_hp * buff.percent // 100
             if delta < 0:
                 delta = -min(-delta, self._floor_hp(unit, -delta))
+            if delta > 0:
+                delta = min(delta, unit.max_hp - unit.hp)
             unit.hp = max(0, min(unit.max_hp, unit.hp + delta))
             buff.damage.append(pb.DamageMsg(livingId=unit.living_id, damageType=DAMAGE_HP, damageValue=-delta,
                                             leftValue=unit.hp, parry=False))  # fmt: skip
@@ -939,25 +1233,42 @@ class Battle:
         p1, p2 = int(row.get("Parameter1") or 100), int(row.get("Parameter2") or 0)
         spread = self.rng.uniform(1 - f["spread"], 1 + f["spread"])
         if self._heals(row):
+            if row.get("CountWay") == HEALING_MAGIC:
+                # Healing coefficients are signed; use full MATK, not attack minus
+                # the recipient's defence. No damage floor, crit or block.
+                heal = -(self._stat(unit, "MagicAttack") * p1 / 100 + p2)
+                percent, flat = self._mods(unit, {HEALING_BOOST})
+                return -max(0, int((heal * (100 + percent) / 100 + flat) * spread / hits)), False, False
             return int(p2 * spread), False, False
-        magic = row.get("CountWay") == MAGIC
+        if row.get("CountWay") == HEALING_MAGIC and row.get("SonType") == "313":
+            return 0, False, False  # Suntoria applies a buff, not direct damage
+        count_way = row.get("CountWay")
+        magic = count_way in {MAGIC, TROOP_MAGIC} or count_way in SYLPH_MAGIC
+        if elemental_forest.immune(self.spec, target.living_id, magic):
+            return 0, False, False
         attack = self._stat(unit, "MagicAttack" if magic else "PhyAttack")
         ignore = self._mods(unit, {IGNORE_MDEF if magic else IGNORE_PDEF})[1]
-        defence = max(0.0, self._stat(target, "MagicDefence" if magic else "PhyDefence") - ignore)
+        raw_defence = self._stat(target, "MagicDefence" if magic else "PhyDefence")
+        defence = 0.0 if count_way in SYLPH_IGNORE_DEFENCE else max(0.0, raw_defence - ignore)
         value = damage(attack, defence, p1, p2, f)
         dealt_pct, dealt_flat = self._mods(unit, {DEALT, DEALT2})
         taken_pct, taken_flat = self._mods(target, {RECEIVED})
         value = value * (100 + dealt_pct) / 100 + dealt_flat
         value = value * (100 + taken_pct) / 100 + taken_flat
-        value *= (100 + self._improve) / 100 * spread * resist_factor(unit, target, f)
+        resistance = resist_factor(unit, target, f)
+        value *= (100 + self._improve) / 100 * spread * resistance
         crit_pct, crit_flat = self._mods(unit, {CRIT})
-        crit = self.rng.random() < 1 - f["crit_base"] ** unit.stats["ForceHit"] + (crit_pct + crit_flat) / 100
+        value *= (100 + unit.will_destroyer) / 100
+        crit = not unit.will_destroyer and (row.get("SonType") == "208" or (
+            self.rng.random() < 1 - f["crit_base"] ** unit.stats["ForceHit"] + (crit_pct + crit_flat) / 100
+        ))
         if crit:
             value *= f["crit_damage"] + self._mods(unit, {CRIT_DAMAGE})[0] / 100
         block = self.rng.random() < 1 - f["block_base"] ** target.stats["Parry"]
         if block:
             value *= f["block_damage"]
-        return max(1, int(value / hits)), crit, block
+        result = max(1, int(value / hits)) + unit.true_damage
+        return result, crit, block
 
     def _act(self, unit: Unit, skill: int) -> int:
         """Executa e manda o 153; devolve a duração da animação em quadros."""
@@ -965,8 +1276,16 @@ class Battle:
         action = self.templates.get("ActionTempInfos", int(row.get("ActionId", skill)), key="ActionId") or {}
         frames = int(action.get("FrameNum", 30)) + 5
         hits = max(1, int(action.get("AttackTimes", 1)))
-        cost = int(row.get("Cost", 0)) if unit.is_player else 0
+        cost = self._cost(skill) if unit.is_player else 0
+        if unit.is_player and int(row.get("Cost", 0)) < 0:
+            for buff in self._listed({unit.living_id}):
+                if buff.active and buff.kind == RAGE_COST:
+                    buff.turn, buff.see, buff.way = 0, 2, ON_ACTION
         unit.sp += cost
+        if unit.rage_per_action:
+            bonus = min(unit.rage_per_action, max(0, 100 - unit.sp))
+            unit.sp += bonus
+            cost += bonus  # packet reports the actual net rage change
         unit.turn += 1
         if unit.is_player and skill in self._once:
             self._once.discard(skill)
@@ -984,6 +1303,8 @@ class Battle:
             awake=self.awake if unit.is_player else 0,  # (visto) só o 153 do herói leva o despertar
             curturn=unit.turn,
         )
+        msg.waitRevives.extend(self._pending_revives)
+        self._pending_revives.clear()
         self._turn_buffs(unit)  # sangramento antes do golpe (visto #1485: 222 -> 197, depois o golpe)
         shared = self.shared
         kills = unit.side != PLAYER_SIDE and 0 < self._kill_turn <= unit.turn
@@ -991,8 +1312,26 @@ class Battle:
             targets = [u for u in self.units if u.alive and u.side == PLAYER_SIDE]
         else:
             targets = self._targets(unit, skill) if unit.alive else []
+        # Multi-shot (SonType 208): two logical attacks, but action 20020 has one animation hit.
+        # Parameters are per shot; choose a living target independently for each shot.
+        multi = row.get("SonType") == "208" and not kills
+        if multi:
+            hits = 1
+            targets = []
+        def multishot_targets() -> Iterable[Unit]:
+            for _ in range(2):
+                pool = [
+                    u for u in self.units if u.alive and u is not unit
+                    and (u.side != unit.side or self._has(unit, {CONFUSED}))
+                ]
+                if not pool or not unit.alive:
+                    break
+                target = self.rng.choice(pool)
+                targets.append(target)
+                yield target
+
         dealt = 0
-        for target in targets:
+        for target in multishot_targets() if multi else targets:
             if target is unit and row.get("AcceptObject") == SELF:  # (visto #562) Fury: dano 0, leftValue 0
                 msg.damages.add(livingId=unit.living_id, damageType=DAMAGE_HP, damageValue=0, leftValue=0, parry=False)
                 continue
@@ -1014,6 +1353,14 @@ class Battle:
                     elif target.side == PLAYER_SIDE and unit.side != PLAYER_SIDE:
                         self.hurt += value
                     dealt += target.side != unit.side
+                # The Flash client groups entries by target and animation hit. For a
+                # one-hit animation, combine repeated shots on the same target.
+                previous = next((d for d in msg.damages if d.livingId == target.living_id), None) if multi else None
+                if previous is not None:
+                    previous.damageValue += value
+                    previous.leftValue = target.hp
+                    previous.parry = previous.parry and block
+                    continue
                 msg.damages.add(
                     livingId=target.living_id,
                     damageType=DAMAGE_HP,
@@ -1028,7 +1375,14 @@ class Battle:
                 buff.way = ON_DEALT
                 for _ in range(dealt if buff.kind == RAGE else 0):
                     self._effect(buff, unit, ON_DEALT)
+        if multi:
+            targets = list({t.living_id: t for t in targets}.values())
         self._skill_buffs(unit, row, targets)
+        if dealt and not self._has(unit, {RAGE_COST}):
+            for buffer_id, chance in self._rage_procs.get(unit.living_id, {}).items():
+                if self.rng.random() * 100 < chance:
+                    self._apply(unit, unit, buffer_id)
+                    break
         msg.sp = unit.sp
         listed = self._listed({unit.living_id} | {t.living_id for t in targets})
         msg.buffers.extend(b.msg() for b in listed)
@@ -1098,6 +1452,17 @@ class Battle:
             return
         for target in [unit] if row.get("AcceptObject") == SELF else [t for t in targets if t.alive]:
             for buffer_id in ids:
+                if row.get("SonType") == "313":
+                    # Suntoria normal/QTE and different levels are alternate
+                    # versions of one regeneration buff, not additive stacks.
+                    for buff in self.buffs:
+                        if (
+                            buff.target == target.living_id
+                            and buff.active
+                            and int(buff.row["Id"]) in {30701, 30702, 30711, 30712, 30721, 30722}
+                            and int(buff.row["Id"]) != buffer_id
+                        ):
+                            buff.turn, buff.see = 0, 2
                 self._apply(unit, target, buffer_id)
 
 

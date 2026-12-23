@@ -9,7 +9,7 @@ PlayerManager.__dragonSoul*). Nas turcas só há pacotes S>C: os campos dos pedi
 from __future__ import annotations
 
 import random
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -59,6 +59,11 @@ FOOD_GP = 10  # 9 comidas = +90 de EXP em força (só turco: online_odul_..._bin
 PAY_BIND = 0
 # MountEditMsg.propertyType (PropertyInfo.getPropertyValue) -> índice em mount_gp
 MOUNT_PROPERTY = {0: 0, 2: 1, 5: 2, 1: 3}  # força, inteligência, físico (Stamina), agilidade (Armor)
+
+
+def mount_training_exp(count: int) -> int:
+    """Each training attempt has a 10% chance of granting five times the normal EXP."""
+    return FOOD_GP * (count + 4 * sum(random.randrange(100) < 10 for _ in range(count)))
 
 
 def mount_gps(sy: PlayerSystems) -> list[int]:
@@ -203,6 +208,9 @@ async def mount_avatar_list(s: GameSession, _: object) -> None:
     send_avatars(s)
     await vip_mount_expired(s)  # (visto) 232017 #18-#20: 4427, 4610, 4426
     send_mount(s)
+    # Reapply the persisted ride/rest state after the client initializes its mount manager.
+    if s.snapshot is not None and mount_info(s.snapshot, s.ctx.templates) is not None:
+        _army(s, cards=False)
 
 
 async def _activate(s: GameSession, msg: pb.MountEditMsg) -> None:
@@ -401,7 +409,7 @@ async def mount_edit(s: GameSession, msg: pb.MountEditMsg) -> None:
         s.log.info("8529 recusado: sem chicote nem diamantes", pedido=str(msg))
         return
     changed, deleted = rules.take_items(snap, food, whips) if whips else ([], [])
-    gps[idx] = min(cap, gps[idx] + n * FOOD_GP)
+    gps[idx] = min(cap, gps[idx] + mount_training_exp(n))
     sy.mount_gp = ",".join(map(str, gps))
     new_mount = soul_mounts(templates, sy, s.ctx.clock.now())
     quests = rules.quest_event(snap, templates, QUEST_MOUNT_TRAIN, 0, 1)  # uma ação de treino, qualquer atributo
@@ -675,13 +683,42 @@ def store_cards(sy: PlayerSystems, found: dict[int, list[int]]) -> None:
 
 
 CARD_ITEM = "600"  # ItemTempInfos.SonType das cartas ("Available after using the ... card"; Property1 = a carta)
+CARD_STAT_BUFF, CARD_MULTIPLIER = 1004, 1006
+# The original orange-card feature is incomplete (placeholder art and missing cards).
+# Keep the implementation and saved ownership, but disable it until assets are ready.
+ORANGE_CARDS_ENABLED = False
+# Original PowcardTempInfos: Tribal Totem (10005), Pos=5, SuiteId=-1, percent=100.
+# Its item description names the Tauren Tribe (1000). Other orange cards can use
+# an explicit SuiteId or a suite's Template1..8 membership if supplied by the data.
+ORANGE_CARD_SUITES = {10005: 1000}
+
+
+def card_suite_id(templates: GameTemplates, temp: int) -> int | None:
+    """Resolve a card to a real client suite without changing its original template."""
+    tpl = templates.get("PowcardTempInfos", temp)
+    if tpl is None:
+        return None
+    if not ORANGE_CARDS_ENABLED and (
+        tpl.get("SonType") == str(CARD_MULTIPLIER) or tpl.get("Profile") == "5"
+    ):
+        return None
+    suite_id = int(tpl.get("SuiteId") or 0)
+    if templates.get("PowCardSuiteTemInfos", suite_id) is not None:
+        return suite_id
+    for suite in templates.rows("PowCardSuiteTemInfos"):
+        if any(suite.get(f"Template{pos}") == str(temp) for pos in range(1, 9)):
+            return int(suite["TemplateId"])
+    fallback = ORANGE_CARD_SUITES.get(temp)
+    if fallback is not None and templates.get("PowCardSuiteTemInfos", fallback) is not None:
+        return fallback
+    return None
 
 
 def card_of(templates: GameTemplates, item: Item) -> int:
     """A carta (``PowcardTempInfos``) de um item SonType 600 (``Property1``); 0 se não é carta."""
     row = templates.get("ItemTempInfos", item.template_id) or {}
     temp = int(row.get("Property1") or 0)
-    return temp if row.get("SonType") == CARD_ITEM and templates.get("PowcardTempInfos", temp) else 0
+    return temp if row.get("SonType") == CARD_ITEM and card_suite_id(templates, temp) is not None else 0
 
 
 def gain_cards(sy: PlayerSystems, templates: GameTemplates, items: list[Item]) -> list[Item]:
@@ -727,12 +764,19 @@ def powcard_msg(
     owned: dict[int, list[int]] = {}
     for temp, (grade, gp, active) in cards(rules.systems(snap)).items():
         tpl = templates.get("PowcardTempInfos", temp) or {}
-        suite_id = int(tpl.get("SuiteId", 0))
+        suite_id = card_suite_id(templates, temp)
+        if suite_id is None:
+            continue  # Never send a nonexistent suite to MagicCardSuitInfo.suiteId.
         if suite_id not in suites:
             suites[suite_id] = msg.suites.add(suiteId=suite_id)
-        owned.setdefault(suite_id, []).append(grade)
+        son_type = int(tpl.get("SonType") or 0)
+        owned.setdefault(suite_id, [])
+        if son_type == CARD_MULTIPLIER:
+            grade, gp = 1, 0  # Orange cards are fixed at grade 1 and do not count for set bonuses.
+        else:
+            owned[suite_id].append(grade)
         card = suites[suite_id].cardInfos.add(tempId=temp, grade=grade, gp=gp, isActive=active)
-        card.buf.sonType, card.buf.bufId = int(tpl.get("SonType", 0)), int(tpl.get("BufId", 0)) + grade - 1
+        card.buf.sonType, card.buf.bufId = son_type, int(tpl.get("BufId", 0)) + grade - 1
         card.buf.fixValue, card.buf.percent = int(tpl.get("fixvalue", 0)), int(tpl.get("percent", 0))
     for suite_id, entry in suites.items():
         row = templates.get("PowCardSuiteTemInfos", suite_id)
@@ -743,6 +787,21 @@ def powcard_msg(
             entry.bufInfos.add(sonType=son_type, bufId=buf_id, fixValue=int(row.get("fixvalue") or 0),
                                percent=int(row.get("percent") or 0))  # fmt: skip
     return msg
+
+
+def _card_stat_buffs(msg: pb.PowCardSuiteListMsg) -> Iterator[tuple[pb.PowCardBufMsg, int]]:
+    """Yield (buff, percent of base stats); orange cards enhance only their own suite's cards.
+
+    isActive is a one-shot client animation flag, not an equipment toggle.
+    Keep the original buff IDs for 4903/4905; the orange card describes the multiplier itself.
+    """
+    for suite in msg.suites:
+        factor = 100 + sum(c.buf.percent for c in suite.cardInfos if c.buf.sonType == CARD_MULTIPLIER)
+        for card in suite.cardInfos:
+            if card.buf.sonType != CARD_MULTIPLIER:
+                yield card.buf, factor if card.buf.sonType == CARD_STAT_BUFF else 100
+        for buf in suite.bufInfos:
+            yield buf, 100  # Set bonuses are not multiplied.
 
 
 S_FIGHT_ADD = 4902
@@ -762,12 +821,11 @@ def fight_add_msg(
     if not cards(rules.systems(snap)):
         return pb.PowcardFightAddMsg() if snap.character.grades >= CARD_OPEN_GRADE else None
     totals: dict[int, dict[str, int]] = {}
-    for suite in powcard_msg(snap, templates, slots).suites:
-        for buf in [*(c.buf for c in suite.cardInfos), *suite.bufInfos]:
-            row = templates.get("CampaignBufferTemps", buf.bufId) or {}
-            got = totals.setdefault(int(row.get("Types") or 0), {})
-            for key in (*BUFF_FLAT, "MagicAttack", "Live"):
-                got[key] = got.get(key, 0) + int(row.get(key) or 0)
+    for buf, factor in _card_stat_buffs(powcard_msg(snap, templates, slots)):
+        row = templates.get("CampaignBufferTemps", buf.bufId) or {}
+        got = totals.setdefault(int(row.get("Types") or 0), {})
+        for key in (*BUFF_FLAT, "MagicAttack", "Live"):
+            got[key] = got.get(key, 0) + int(row.get(key) or 0) * factor // 100
     msg = pb.PowcardFightAddMsg()
     for camp, t in totals.items():
         if camp:
@@ -802,8 +860,8 @@ def camp_buffs_msg(
     ao sair, no login e no 4595): os buffs das cartas e coleções do 4905 cujo ``CampaignBufferTemps.Types`` é o do lugar
     (cada coleção é de um tipo: a 1000 dá 3041/3020/3000 no 800, a 1001 dá 4061/4020/4000 no 802)."""
     msg = pb.PowCardBufListMsg()
-    for suite in powcard_msg(snap, templates, slots).suites if camp else ():
-        for buf in [*(c.buf for c in suite.cardInfos), *suite.bufInfos]:
+    if camp:
+        for buf, _ in _card_stat_buffs(powcard_msg(snap, templates, slots)):
             if int((templates.get("CampaignBufferTemps", buf.bufId) or {}).get("Types") or 0) == camp:
                 msg.bufInfos.add().CopyFrom(buf)
     return msg
@@ -815,10 +873,14 @@ def camp_stats(
     """O que os buffs do 4903 somam nos atributos do herói na luta (dedução: as colunas de ``CampaignBufferTemps``
     com os nomes do ``HeroStats``; Crit e Block como ForceHit e Parry, Leadpawn fica fora)."""
     total: dict[str, int] = {}
-    for buf in camp_buffs_msg(snap, templates, camp, slots).bufInfos:
+    if not camp:
+        return total
+    for buf, factor in _card_stat_buffs(powcard_msg(snap, templates, slots)):
         row = templates.get("CampaignBufferTemps", buf.bufId) or {}
+        if int(row.get("Types") or 0) != camp:
+            continue
         for col, key in CARD_STATS.items():
-            total[key] = total.get(key, 0) + int(row.get(col) or 0)
+            total[key] = total.get(key, 0) + int(row.get(col) or 0) * factor // 100
     return total
 
 
@@ -865,7 +927,12 @@ async def powcard_op(s: GameSession, msg: pb.PowCardReqMsg) -> None:
         card, tpl = found.get(msg.cardId), templates.get("PowcardTempInfos", msg.cardId)
         types = str(CARD_GRADE_BASE + int(tpl["Profile"])) if tpl else ""
         nxt = rules.upgrade_row(templates, types, card[0] + 1) if card else None
-        if card is None or nxt is None or card[1] < int(nxt["Data"]):
+        if (
+            card is None
+            or nxt is None
+            or (tpl and int(tpl.get("SonType") or 0) == CARD_MULTIPLIER)
+            or card[1] < int(nxt["Data"])
+        ):
             s.log.info("9505 recusado", pedido=str(msg))
             return
         card[0], card[1] = card[0] + 1, card[1] - int(nxt["Data"])
@@ -898,7 +965,7 @@ async def _activate_all(s: GameSession, snap: PlayerSnapshot, sy: PlayerSystems,
     if not new:
         alert(s, NO_CARDS)
         return
-    suites = {int((templates.get("PowcardTempInfos", t) or {}).get("SuiteId") or 0) for t in found}
+    suites = {card_suite_id(templates, t) for t in found}
     for card in found.values():
         card[2] = 0
     changed: list[Item] = []
@@ -907,7 +974,8 @@ async def _activate_all(s: GameSession, snap: PlayerSnapshot, sy: PlayerSystems,
     for temp, item in new.items():
         found[temp] = [1, 0, 1]
         (gone if bag.take_one(snap, item, 1) else changed).append(item)
-        suite = int((templates.get("PowcardTempInfos", temp) or {}).get("SuiteId") or 0)
+        suite = card_suite_id(templates, temp)
+        assert suite is not None  # card_of validated the suite before consuming the item.
         if suite not in suites:
             suites.add(suite)
             name = (templates.get("PowCardSuiteTemInfos", suite) or {}).get("TemplateName", "")
@@ -943,7 +1011,7 @@ async def _burn_cards(s: GameSession, snap: PlayerSnapshot, sy: PlayerSystems, f
         temp = card_of(templates, item)
         card = found.get(temp)
         tpl = templates.get("PowcardTempInfos", temp) if temp else None
-        if card is None or tpl is None:
+        if card is None or tpl is None or int(tpl.get("SonType") or 0) == CARD_MULTIPLIER:
             continue
         top = rules.upgrade_row(templates, str(CARD_GRADE_BASE + int(tpl["Profile"])), card[0] + 1)
         cap = int(top["Data"]) if top else card[1]  # no grau máximo não engole

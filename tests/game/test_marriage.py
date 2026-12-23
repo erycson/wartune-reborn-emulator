@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from tests.game.harness import Game, logged_in
 from wartune_server.domain.models import CashLedger, Item, MarriageState
-from wartune_server.game.handlers import marriage
+from wartune_server.game.handlers import marriage, wedding
 from wartune_server.game.session import GameSession
 from wartune_server.protocol.messages import wartune_pb2 as pb
 
@@ -52,8 +52,8 @@ async def _engage(a: Game, b: Game) -> None:
 
 
 async def ceremony(a: Game, b: Game) -> list:  # type: ignore[type-arg]
-    """Sala (op 6), os dois entram (op 13) e o voto do padre (8760 op 101)."""
-    a.client.send(8759, pb.MarriageOpMsg(opType=6))
+    """Open Ceremony Hall, enter the room and exchange vows."""
+    a.client.send(8759, pb.MarriageOpMsg(opType=10))
     [room] = pb.EngageMsg.FromString((await a.until(4662))[-1].body).engageInfos
     key = f"{room.userIdA}_{room.userIdB}"
     for g in (a, b):
@@ -81,11 +81,61 @@ async def test_propose_engage_marry_and_divorce(tmp_path: Path) -> None:
         assert _session(a).snapshot.marriage.state == MarriageState.ENGAGED  # type: ignore[union-attr]  # só reserva
         assert payer.point == 20000 - 3999  # noivo não tem marTime: o cliente mostra e cobra o preço cheio
         assert info.speTemplateId == 3  # cerimônia reservada: o padre oferece o voto (101)
+        await a.idle()
+        await b.idle()
+        assert wedding.of_couple(a.user_id) is not None
+        assert wedding.of_couple(a.user_id) is wedding.of_couple(b.user_id)
+        room = wedding.of_couple(a.user_id)
+        assert room is not None
+        assert wedding.room_msg(room).property6 == 1
+        assert wedding.room_msg(room, present=False).property6 == 0
+        # Recover a legacy paid reservation with no room, without charging again.
+        wedding.load([])
+        a.client.send(8759, pb.MarriageOpMsg(opType=10))
+        [recovered] = pb.EngageMsg.FromString((await a.until(4662))[-1].body).engageInfos
+        assert (recovered.property2, recovered.property6) == (3, 1)
+        b.client.send(8759, pb.MarriageOpMsg(opType=10))
+        [same] = pb.EngageMsg.FromString((await b.until(4662))[-1].body).engageInfos
+        assert same.property6 == 1
+        assert (same.userIdA, same.userIdB, same.property3) == (
+            recovered.userIdA, recovered.userIdB, recovered.property3
+        )
+        assert payer.point == 20000 - 3999
+
         got = await ceremony(a, b)
         info = pb.MarriageMsg.FromString([p for p in got if p.code == 4657][-1].body)
         assert _session(a).snapshot.marriage.state == MarriageState.MARRIED  # type: ignore[union-attr]
         assert len(info.marTime) == 19 and info.speTemplateId == 0  # "YYYY-MM-DD hh:mm:ss" (MarryInfo)
         assert any(p.code == 148 for p in got)  # presentes da cerimônia pelo correio, no voto
+
+        # Rose Hazels support both individual and bulk use, with shared satisfaction.
+        snap = _session(a).snapshot
+        other = _session(b).snapshot
+        assert snap is not None and other is not None
+        assert snap.marriage is not None and other.marriage is not None
+        before = marriage.couple(snap.marriage)["happy"]
+        roses = Item(a.user_id, marriage.ROSE, pos=65, count=12000)
+        snap.items.append(roses)
+        await a.server.services.characters.save(roses)
+        for count, remaining in ((1, 11999), (11999, 0)):
+            a.client.send(5006, pb.ItemUseMsg(pos=65, count=count, bagType=1))
+            info = pb.MarriageMsg.FromString((await a.until(4657))[-1].body)
+            assert info.happy == before + 12000 - remaining
+            mate_info = pb.MarriageMsg.FromString((await b.until(4657))[-1].body)
+            assert mate_info.happy == info.happy
+            assert roses.count == remaining
+        assert roses not in snap.items
+        assert marriage.couple(other.marriage)["happy"] == before + 12000
+
+        # Leaving must rebuild Cloud City before switching scenes.
+        a.client.send(5025, pb.RoomExitMsg())
+        packets = await a.until(4606)
+        codes = [p.code for p in packets]
+        assert codes.index(22) < codes.index(4595) < codes.index(4606)
+        assert _session(a).campaign is None
+        assert _session(a).space_pos is not None
+        assert _session(b).campaign is not None
+        await b.until(22)
 
         b.client.send(15049, pb.MarriageOpMsg(opType=4, property1=3, payType=1))  # casado, nas 72 h: desconto
         await a.until(4658)

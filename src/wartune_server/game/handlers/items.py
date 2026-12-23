@@ -13,12 +13,12 @@ from datetime import datetime, timedelta
 from google.protobuf.message import Message
 
 from ...domain import gameday
-from ...domain.models import BagType, EventState, Hero, Item, Pawn, PlayerSnapshot
+from ...domain.models import BagType, EventState, Hero, Item, Pawn, PlayerSnapshot, RelationType
 from ...protocol.messages import wartune_pb2 as pb
 from ...services import cash
 from ...services.ledger import item_entry
 from ...templates.repository import Row
-from .. import bag, buffs, daily, monsters, rewards, rules, space, taxas
+from .. import bag, buffs, container_rewards, daily, monsters, rewards, rules, social, space, taxas
 from .. import events as ev
 from ..builders import login as b
 from ..builders.army import castle_pawns
@@ -50,6 +50,7 @@ S_EFFECT, S_ITEM_BUFFER = 110, 4188  # PropertyUpdatedMsg e ItemBufferRspMsg dos
 BOX, USE, GEM_BOX, BLOOD, EFFECT = "298", "203", "206", "209", "201"  # ItemTempInfo.SonType usáveis
 MOUNT_CARD = "218"  # carta de montaria
 POWER_CARD = "600"  # carta de poder (systems.CARD_ITEM)
+BOUNTY_SCROLL = "213"  # Property1 = qualidade da missão
 PROTECTION = buffs.PROTECTION  # City Protection Token (208006): o cliente conta pelo 4452 e para com o 8562
 S_CASTLE_TIME = 4452
 STORE_STONE = 208014  # Soul Crystal (SonType 293): Property1 = EXP do cristal (8484)
@@ -284,7 +285,7 @@ async def bag_move(s: GameSession, msg: pb.ItemReqMsg) -> None:
 @router.on(5006)
 async def use_item(s: GameSession, msg: pb.ItemUseMsg) -> None:
     """Usa um item da mochila conforme o SonType: pacote (298), recurso (203), caixa de pedras
-    (206), poção de HP (209), pergaminho de efeito (201), Divine Light (316) ou carta de montaria (218). Os outros
+    (206), poção de HP (209), pergaminho de efeito (201), bounty (213), Divine Light (316) ou carta de montaria (218). Os outros
     dependem de sistemas que não existem e são recusados."""
     snap = s.snapshot
     assert snap is not None
@@ -293,14 +294,87 @@ async def use_item(s: GameSession, msg: pb.ItemUseMsg) -> None:
     if item is None or row is None or item.is_locked or snap.character.grades < int(row.get("NeedGrades") or 0):
         s.log.info("5006 recusado", pedido=str(msg))
         return
+    if row.get("SonType") == "217":
+        if not await _gift_roses(s, item, row, msg):
+            s.log.info("5006 rose rejected", recipient=msg.friendId, count=msg.count)
+        return
+    if item.template_id == 208034 and row.get("SonType") == "322":
+        from .marriage import use_rose_hazel
+
+        if not await use_rose_hazel(s, item, msg.count):
+            s.log.info("Rose Hazel use refused", count=msg.count)
+        return
     n = max(1, min(msg.count, item.count))
     uses = {BOX: _open_box, USE: _use_resource, GEM_BOX: _open_gem_box, BLOOD: _use_blood, EFFECT: _use_effect}
     uses[monsters.FOG_SON_TYPE] = _use_divine_light
     uses[MOUNT_CARD] = _use_mount_card
+    uses["306"] = _use_sylph_seal
     uses[POWER_CARD] = _use_power_card
+    if row.get("SonType") == BOUNTY_SCROLL:
+        from .offer import use_bounty_scroll  # offer imports player
+
+        uses[BOUNTY_SCROLL] = use_bounty_scroll
     use = uses.get(row.get("SonType", ""))
     if use is None or not await use(s, item, row, n):
         s.log.info("5006 recusado", pedido=str(msg), item=item.template_id, sontype=row.get("SonType"))
+
+
+async def _gift_roses(s: GameSession, item: Item, row: Row, msg: pb.ItemUseMsg) -> bool:
+    """Rose gifts: Property1 charm, Property2 friendship, Property3 public announcement."""
+    snap = s.snapshot
+    assert snap is not None
+    uid, n = msg.friendId, msg.count
+    if uid <= 0 or uid == s.player_id or not 0 < n <= item.count:
+        return False
+    charm = int(row.get("Property1") or 0)
+    friendship = int(row.get("Property2") or 0)
+    public = int(row.get("Property3") or 0)
+    if charm <= 0 or friendship <= 0 or (public and n != 1):
+        return False
+    mine = social.relation_to(s, uid)
+    if mine is None or mine.relation != RelationType.FRIEND:
+        return False
+    theirs = await social.row_of(s.ctx, uid, s.player_id)
+    target = (await social.characters(s.ctx, [uid])).get(uid)
+    if (target is None or target.server_id != snap.character.server_id or
+            theirs is None or theirs.relation != RelationType.FRIEND):
+        return False
+    # Recheck after database reads; a friend may have removed us in the meantime.
+    if (social.relation_to(s, uid) is not mine or mine.relation != RelationType.FRIEND
+            or theirs.relation != RelationType.FRIEND or item not in snap.items
+            or item.is_locked or n > item.count):
+        return False
+    old_count = item.count
+    old_charm, old_mine, old_theirs = target.charm, mine.friend_gp, theirs.friend_gp
+    changed, gone = _consume(snap, item, n)
+    target.charm += charm * n
+    mine.friend_gp += friendship * n
+    theirs.friend_gp += friendship * n
+    try:
+        await s.ctx.characters.save(target, mine, theirs, *changed, delete=tuple(gone))
+    except Exception:
+        item.count = old_count
+        if gone:
+            snap.items.append(item)
+        target.charm, mine.friend_gp, theirs.friend_gp = old_charm, old_mine, old_theirs
+        raise
+    _send_items(s, changed, gone)
+    s.send(165, social.friend_update(s.ctx, uid, mine))
+    alert(s, f"Sent {charm * n} roses to {target.nickname}.")
+    other = s.ctx.online.get(uid)
+    if other is not None:
+        other.send(165, social.friend_update(s.ctx, s.player_id, theirs))
+        other.send(3, pb.PlayerMsg(playerId=uid, charm=target.charm))
+        alert(other, f"{snap.character.nickname} sent you {charm * n} roses!")
+    if public:
+        # Plain system announcement; the exact original petal animation protocol is unverified.
+        note = re.sub(r"[<>]", "", msg.battleId.strip())[:38]
+        text = f"{snap.character.nickname} sent {charm * n} roses to {target.nickname}!"
+        if note:
+            text += f" {note}"
+        for online in s.ctx.online.sessions():
+            online.send(S_CHAT, pb.ChatChannelMsg(channel=12, otherId=-1, userType=1, encodeMsg=text))
+    return True
 
 
 async def _open_box(s: GameSession, box: Item, row: Row, _: int) -> bool:
@@ -493,8 +567,7 @@ async def _use_copies(s: GameSession, item: Item, n: int, times: int) -> bool:
 
 async def _open_gem_box(s: GameSession, box: Item, row: Row, n: int) -> bool:
     """Caixa de pedras (``GEM_BOX_LEVELS``): uma pedra aleatória do nível por caixa, entre as 8 do
-    ``TransformInfos`` daquele nível. As outras caixas 206 têm o conteúdo só na descrição
-    (Property1 = o próprio id, sem tabela de drop nos templates) e são recusadas."""
+    ``TransformInfos`` daquele nível. As outras caixas 206 usam o catálogo de recompensas do banco."""
     snap = s.snapshot
     assert snap is not None
     templates = s.ctx.templates
@@ -503,7 +576,7 @@ async def _open_gem_box(s: GameSession, box: Item, row: Row, n: int) -> bool:
         cards = _kit_cards(s, kits[str(box.template_id)], n)
         return cards is not None and await _box_items(s, box, n, cards)
     if box.template_id not in GEM_BOX_LEVELS:
-        return await _open_described(s, box, row, n)
+        return await _open_catalog_box(s, box, n)
     low, high = GEM_BOX_LEVELS[box.template_id]
     stones: dict[int, int] = {}
     for _ in range(n):
@@ -516,18 +589,26 @@ async def _open_gem_box(s: GameSession, box: Item, row: Row, n: int) -> bool:
 
 
 def _kit_cards(s: GameSession, pool: list[list[int]], n: int) -> dict[int, int] | None:
-    """Kit de invocador (2131016-2131018): uma carta por kit. A raridade é ``ItemTempInfos.Profile`` das cartas
+    """Kit de invocador (2131016-2131018, 2131023): uma carta por kit. A raridade é ``ItemTempInfos.Profile`` das cartas
     (SonType 600; 1 comum ... 5); a descrição do kit diz "high chance" de uma e "lower chance" da seguinte, o peso
     está em ``taxas.summoner_kits`` (0138). (visto) captura 20261029-121453-1 #4024-#4026: 5 Expert -> 4 de Profile 2
     e 1 de Profile 3, um item de carta por kit."""
+    from . import systems
+
     by_profile: dict[int, list[int]] = {}
     for r in s.ctx.templates.rows("ItemTempInfos"):
         if r.get("SonType") == POWER_CARD:
-            by_profile.setdefault(int(r.get("Profile") or 0), []).append(int(r["TemplateId"]))
+            profile = int(r.get("Profile") or 0)
+            if profile == 5 and not systems.ORANGE_CARDS_ENABLED:
+                continue
+            by_profile.setdefault(profile, []).append(int(r["TemplateId"]))
     cards: dict[int, int] = {}
     for _ in range(n):
-        profile = random.choices([p for p, _ in pool], weights=[w for _, w in pool])[0]
-        if not (choices := sorted(by_profile.get(int(profile), []))):
+        profile = int(random.choices([p for p, _ in pool], weights=[w for _, w in pool])[0])
+        # Preserve one card per kit, including configured legendary rolls.
+        if profile == 5 and not systems.ORANGE_CARDS_ENABLED:
+            profile = 4
+        if not (choices := sorted(by_profile.get(profile, []))):
             return None
         tid = random.choice(choices)
         cards[tid] = cards.get(tid, 0) + 1
@@ -540,7 +621,8 @@ async def _box_items(s: GameSession, box: Item, n: int, stones: dict[int, int]) 
     snap = s.snapshot
     assert snap is not None
     templates, now = s.ctx.templates, s.ctx.clock.now()
-    if not bag.fits(snap, templates, stones.items(), now):
+    freed = int(n == box.count and 0 <= box.pos < bag.capacity(snap.character, now))
+    if not bag.fits(snap, templates, stones.items(), now, freed=freed):
         return False
     changed, gone = _consume(snap, box, n)
     got = [i for tid, count in stones.items() for i in bag.add(snap, templates, tid, count, now)]
@@ -558,74 +640,36 @@ async def _box_items(s: GameSession, box: Item, n: int, stones: dict[int, int]) 
     return True
 
 
-_NAMES: dict[int, dict[str, int]] = {}  # id(templates) -> nome normalizado -> TemplateId (o menor)
-_FIXED = re.compile(r"\b(?:Contents|Contains|containing):\s*", re.I)
-_ONE_OF = re.compile(r"one of the following(?: items)?:\s*", re.I)
-_MAYBE = re.compile(r"chance|may contain|random", re.I)
-_TOKEN = re.compile(r"^(?:(\d[\d,]*) (.+)|(.+?) ?[x×\*] ?(\d[\d,]*)|(.+))$")  # sem número: 1
-
-
-def _norm(name: str) -> str:
-    return re.sub(r"[.\s]+", " ", name).strip().lower()
-
-
-def _named(s: GameSession, name: str) -> int | None:
-    index = _NAMES.get(id(s.ctx.templates))
-    if index is None:
-        index = {}
-        for r in sorted(s.ctx.templates.rows("ItemTempInfos"), key=lambda r: abs(int(r["TemplateId"]))):
-            index.setdefault(_norm(r.get("TemplateName", "")), int(r["TemplateId"]))
-        _NAMES[id(s.ctx.templates)] = index
-    key = _norm(name)  # plural/singular: "Runestones", "Crypt Token" (o nome é "Crypt Tokens")
-    return index.get(key, index.get(key[:-1] if key.endswith("s") else key + "s"))
-
-
-def box_contents(s: GameSession, description: str) -> tuple[list[tuple[int, int]], bool] | None:
-    """O conteúdo de uma caixa 206 pela descrição inglesa (``ItemTempInfos.Description``): "Contents: 300,000 Gold,
-    Bullhorn (Large) x10, ..." (tudo) ou "one of the following: 10000 Gold, 2000 Daru, ..." (um, ``True``). Tudo ou
-    nada: um nome que não bate com um ``TemplateName`` (ou texto com "chance"/"May contain" fora da lista de um)
-    recusa a caixa (None)."""
-    one = _ONE_OF.search(description)
-    fixed = _FIXED.search(description)
-    if one is None and (fixed is None or _MAYBE.search(description)):
-        return None
-    start = (one or fixed).end()  # type: ignore[union-attr]
-    body = re.split(r"\.(?=\s+[A-Z]|\s*$)|\bUnlocks\b", description[start:])[0]  # "Lvl. 3" não fecha a frase
-    body = re.sub(r"([x×]\s?\d(?:[\d,]*\d)?)\s+(?=[A-Z\[])", r"\1, ", body)  # "Shard x5 Gold x100000" sem vírgula
-    goods: list[tuple[int, int]] = []
-    for part in re.split(r",(?!\d{3})\s*|\s+or\s+", body.strip().rstrip(".")):
-        m = _TOKEN.match(part.strip())
-        if m is None:
-            return None
-        count, name = (m[1], m[2]) if m[1] else (m[4], m[3]) if m[4] else ("1", m[5])
-        tid = _named(s, name)
-        if tid is None or (tid < 0 and tid not in CURRENCIES and tid != rewards.AMETHYST):
-            return None
-        goods.append((tid, int(count.replace(",", ""))))
-    return (goods, one is not None) if goods else None
-
-
-async def _open_described(s: GameSession, box: Item, row: Row, n: int) -> bool:
-    """Caixa 206 sem tabela de drop (Property1 = o próprio id): o conteúdo vem da descrição (``box_contents``).
-    "one of the following": TODO(inventado) sorteio uniforme entre as opções (a descrição não dá chance). Mochila
-    cheia: recusa com o aviso do pacote 298 (visto 215937 #585)."""
+async def _open_catalog_box(s: GameSession, box: Item, n: int) -> bool:
+    """Open a SonType 206 container using the reconstructed ID-based reward catalog."""
     snap = s.snapshot
     assert snap is not None
     templates, now, c = s.ctx.templates, s.ctx.clock.now(), snap.character
-    parsed = box_contents(s, row.get("Description", ""))
-    if parsed is None:
+    catalog = s.ctx.world.settings.get(container_rewards.key(box.template_id)) or {}
+    definition = catalog.get(str(box.template_id))
+    if definition is None:
+        s.log.info("container reward table missing", item=box.template_id)
         return False
-    options, one = parsed
-    drops: dict[int, int] = {}
-    for _ in range(n):
-        for tid, count in [random.choice(options)] if one else options:
-            drops[tid] = drops.get(tid, 0) + count
-    goods = [(t, k) for t, k in drops.items() if t > 0]
-    if not bag.fits(snap, templates, goods, now):
+
+    def known(tid: int) -> bool:
+        return tid != box.template_id and (
+            tid in CURRENCIES
+            or tid in (rewards.AMETHYST, rewards.EXP)
+            or (tid > 0 and templates.get("ItemTempInfos", tid) is not None)
+        )
+
+    drops = container_rewards.roll(definition, n, known)
+    if drops is None:
+        s.log.warning("invalid container reward table", item=box.template_id)
+        return False
+    unbound = set(definition.get("unbound", []))  # validated by roll
+    goods = [(t, k, t not in unbound) for t, k in drops.items() if t > 0]
+    freed = int(n == box.count and 0 <= box.pos < bag.capacity(c, now))
+    if not bag.fits(snap, templates, goods, now, freed=freed):
         send(s, S_ALERT, pb.ChatChannelMsg(channel=7, encodeMsg="Inventory full, unable to retrieve item."))
         return False
     changed, gone = _consume(snap, box, n)  # antes de qualquer await
-    got = [i for t, k in goods for i in bag.add(snap, templates, t, k, now)]
+    got = [i for t, k, binds in goods for i in bag.add(snap, templates, t, k, now, binds=binds)]
     point, gift = drops.pop(-400, 0), drops.pop(-500, 0)
     rewards.grant(snap, templates, [(t, k) for t, k in drops.items() if t < 0])
     ledger = cash.change(c, point, gift, "item", f"5006:{box.template_id}", now) if point or gift else None
@@ -669,26 +713,78 @@ async def _use_blood(s: GameSession, item: Item, row: Row, n: int) -> bool:
     return True
 
 
+async def _use_sylph_seal(s: GameSession, item: Item, row: Row, _: int) -> bool:
+    """Sylph seal: one pet per use; do not consume a seal if the roster is full."""
+    from .pets import S_PETS, new_sealed_pet, pets_msg, roster_full
+
+    snap = s.snapshot
+    assert snap is not None
+    templates = s.ctx.templates
+    if roster_full(snap):
+        return False
+    pet = new_sealed_pet(snap, templates, row, item.is_binds)
+    if pet is None:
+        return False
+    changed, gone = _consume(snap, item, 1)
+    await s.ctx.characters.save(pet, *changed, delete=tuple(gone))
+    snap.pets.append(pet)
+    _send_items(s, changed, gone)
+    s.send(S_PETS, pets_msg(snap, templates, [pet]))
+    return True
+
+
 async def _use_mount_card(s: GameSession, item: Item, row: Row, _: int) -> bool:
     """Carta de montaria (SonType 218, ``MountsManager.sendUseGoods``): ``Property1`` = montaria, ``Property2`` =
     dias (-1 = permanente), ``Property3`` = Beast Soul Lvl pedido ("Requires Beast Soul Lvl {0}"). Uma por uso; a
-    temporária soma dias, a que já é permanente recusa."""
+    temporária soma dias; a permanente repetida pode virar Beast Souls (mount_card_resolve_*)."""
     from .systems import grant_mount, send_avatars, soul_grade  # systems importa hero, que vem antes deste módulo
 
     snap = s.snapshot
     assert snap is not None
     sy, mount = rules.systems(snap), int(row.get("Property1") or 0)
-    if s.ctx.templates.get("MountTempInfos", mount) is None or int(row.get("Property3") or 0) > soul_grade(
-        s.ctx.templates, sy
-    ):
+    templates, now = s.ctx.templates, s.ctx.clock.now()
+    tpl = templates.get("MountTempInfos", mount)
+    if tpl is None or int(row.get("Property3") or 0) > soul_grade(templates, sy):
         return False
-    if not grant_mount(sy, mount, int(row.get("Property2") or 0), s.ctx.clock.now()):
-        return False
+    days = int(row.get("Property2") or 0)
+    if not grant_mount(sy, mount, days, now):
+        # PlayerBagCellClickMediator / GoodsItemMenu: only recyclable permanent cards.
+        if days != -1 or int(row.get("Refresh") or 0) == -1:
+            return False
+        return await _recycle_mount_card(s, item, tpl, now)
     changed, gone = _consume(snap, item, 1)
     await s.ctx.characters.save(sy, *changed, delete=tuple(gone))
 
     _send_items(s, changed, gone)
     send_avatars(s)
+    return True
+
+
+async def _recycle_mount_card(s: GameSession, item: Item, mount: Row, now: datetime) -> bool:
+    """Duplicate permanent mount card -> token 14 (Beast Souls), not an inventory item."""
+    from .login import S_TOKENS, tokens_msg
+
+    snap = s.snapshot
+    assert snap is not None
+    templates = s.ctx.templates
+
+    def config(name: str) -> int:
+        row = templates.get("ConfigInfos", name, key="ConfigName")
+        return int(row["ConfigValue"]) if row else 0
+
+    if config("mount_card_resolve_to_item") != rewards.BEAST_SOUL:
+        return False
+    amount = int(mount.get("Power") or 0) * config("mount_card_resolve_multiple")
+    if amount <= 0:
+        return False
+    state = ev.state(snap, rewards.BEAST_SOUL_KEY, now)
+    state.value += amount
+    state.updated_at = now
+    changed, gone = _consume(snap, item, 1)
+    await s.ctx.characters.save(state, *changed, delete=tuple(gone))
+    _send_items(s, changed, gone)
+    s.send(S_TOKENS, tokens_msg(snap))
+    alert(s, f"Received:Beast Souls x{amount}")
     return True
 
 
@@ -699,15 +795,17 @@ async def _use_power_card(s: GameSession, item: Item, row: Row, n: int) -> bool:
     just received the 1st card, [coleção]." quando é a primeira da coleção, 83 "Card {nome} has been successfully
     activated!", 4905, 4902 e 3. O 111 é o primeiro dos dois textos. Só abre uma cópia, e só se a carta é nova; a
     repetida é recusada (fica na mochila para o op 3 do 9505 engolir)."""
-    from .systems import S_CAMP_BUFFS, cards, gain_cards, send_cards, store_cards
+    from .systems import S_CAMP_BUFFS, card_suite_id, cards, gain_cards, send_cards, store_cards
 
     snap = s.snapshot
     assert snap is not None
     templates = s.ctx.templates
     sy = rules.systems(snap)
     temp = int(row.get("Property1") or 0)
-    suite = int((templates.get("PowcardTempInfos", temp) or {}).get("SuiteId") or 0)
-    first = not any(int((templates.get("PowcardTempInfos", t) or {}).get("SuiteId") or 0) == suite for t in cards(sy))
+    suite = card_suite_id(templates, temp)
+    if suite is None:
+        return False
+    first = not any(card_suite_id(templates, t) == suite for t in cards(sy))
     n = 1  # gain_cards abre uma cópia por item
     copy = Item(item.character_id, item.template_id, count=n)
     if not gain_cards(sy, templates, [copy]):
@@ -1105,11 +1203,14 @@ def _copy[M: Message](src: Message, dst: M) -> M:
 @router.on(8199)
 async def equip_look(s: GameSession, msg: pb.DetailReqMsg) -> None:
     """Ficha de outro jogador (4125): equipamento do líder e os atributos dele."""
-    other = s.ctx.online.get(msg.otherId)
-    try:
-        snap = other.snapshot if other is not None and other.snapshot else await s.ctx.characters.snapshot(msg.otherId)
-    except Exception:  # noqa: BLE001  (id que não existe)
-        snap = None
+    room = s.ctx.rooms.of(s.player_id)
+    snap = room.companion_snapshots.get(msg.otherId) if room else None
+    if snap is None:
+        other = s.ctx.online.get(msg.otherId)
+        try:
+            snap = other.snapshot if other is not None and other.snapshot else await s.ctx.characters.snapshot(msg.otherId)
+        except Exception:  # noqa: BLE001  (id que não existe)
+            snap = None
     if snap is None or snap.leader is None:
         s.log.info("8199 recusado: jogador não encontrado", pedido=str(msg))
         return
@@ -1122,7 +1223,12 @@ async def equip_look(s: GameSession, msg: pb.DetailReqMsg) -> None:
         b.hero_info(leader, cid, rules.leader_stats(snap, s.ctx.templates, s.ctx.clock.now())), pb.SimpleHeroMsg()
     )
     hero.tempateId, hero.nickName = leader.template_id, snap.character.nickname or ""
+    hero.totalGeste, hero.totalCharm = snap.character.geste, snap.character.charm
     out.army.CopyFrom(pb.SimpleArmyMsg(playerId=cid, nickName=snap.character.nickname or "", simpleHero=hero))
+    guild = s.ctx.guilds.of(cid)
+    if guild is not None:
+        out.army.consortiaId = guild[0].id or 0
+        out.army.consortiaName = guild[0].name
     out.army.storeGrade, out.army.appellid = snap.character.store_grade, snap.character.appell_id
     send(s, S_DETAIL, out)
 

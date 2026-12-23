@@ -124,6 +124,8 @@ def maze_refusal(snap: PlayerSnapshot, templates: GameTemplates, tower: mz.Tower
     first = max(tower.index, 1)
     if load(snap) is not None:
         return BUSY
+    if tower.index <= 0 and tower.enters >= int(cfg["max_enter"]):
+        return BROKEN  # No daily entries left.
     if tower.record < int(cfg["sweep_from"]) or not first <= last <= tower.record - 1:
         return BAD_LAYER
     if snap.character.gold < (last - first + 1) * gold_cost(templates, MAZE):
@@ -163,6 +165,12 @@ def settle_maze(
         kind = mz.kind_of(sweep.campaign_id) or mz.CATACOMBS
         box = mz.chest_goods(cfg, floor, kind) if floor % int(cfg["chest_every"]) == 0 else []
         got = [(int(t), int(n)) for t, n in box]
+        if kind == mz.NECROPOLIS:
+            got.extend(
+                (int(t), int(n)) for t, n, chance in cfg["drops"]
+                if random.random() < float(chance)
+                and rules.quest_goods_wanted(snap, templates, int(t), kind.campaign)
+            )
         if got and not rewards.can_grant(snap, templates, got, now):
             got = []  # (dedução) mochila cheia: o andar segue sem o baú
         if got:

@@ -105,6 +105,33 @@ def remain_points(pet: Pet) -> int:
     return POINTS_PER_GRADE * (pet.grade - 1) - (pet.power + pet.intel + pet.physi + pet.armor)
 
 
+def auto_allocate_points(pet: Pet, templates: GameTemplates) -> bool:
+    """Spend unused level points on the species' dominant offensive aptitude.
+
+    Use template limits rather than rolled or enchanted aptitudes so the
+    allocation is stable. Split equal offensive aptitudes deterministically.
+    Unknown templates are left untouched.
+    """
+    points = remain_points(pet)
+    tpl = templates.get("PetTempInfos", pet.template_id)
+    if points <= 0 or not tpl:
+        return False
+    power = int((tpl.get("PowerApt") or "0").split(",")[-1])
+    intel = int((tpl.get("IntelApt") or "0").split(",")[-1])
+    if max(power, intel) <= 0:
+        return False
+    if power > intel:
+        pet.power += points
+    elif intel > power:
+        pet.intel += points
+    else:
+        spent = POINTS_PER_GRADE * (pet.grade - 1) - points
+        physical = (spent + points + 1) // 2 - (spent + 1) // 2
+        pet.power += physical
+        pet.intel += points - physical
+    return True
+
+
 def _floor(steps: list[tuple[int, int]], grade: int) -> int:
     return next((need for g, need in steps if g == grade), 0)
 
@@ -176,6 +203,25 @@ def add_pet_gp(pet: Pet, templates: GameTemplates, gp: int, hero_grade: int) -> 
             break
         pet.grade = max(pet.grade, g)
     pet.gp = min(pet.gp, _floor(steps, top + 1) or _floor(steps, top))
+    auto_allocate_points(pet, templates)
+
+
+def combat_stats(info: pb.PetInfoMsg) -> dict[str, int]:
+    """Actual Sylph attack and defence, matching the client PetData getters."""
+    strength = info.power * info.powerApti
+    intel = info.intel * info.intelApti
+    armor = info.armor * info.armorApti
+    return {
+        "PhyAttack": 18 * strength // 10000 + info.bagAttack,
+        "MagicAttack": 18 * intel // 10000 + info.bagMagicattack,
+        "PhyDefence": 9 * (armor + strength) // 10000 + info.bagDefence,
+        "MagicDefence": 9 * (armor + intel) // 10000 + info.bagMagicdefence,
+    }
+
+
+def battle_rating(info: pb.PetInfoMsg) -> int:
+    """PetData.calculatefightPower, including equipped attack, defence and HP."""
+    return 700 + sum(combat_stats(info).values()) + info.maxHp // 5
 
 
 def pet_info(pet: Pet, templates: GameTemplates, equip: Sequence[Item] = ()) -> pb.PetInfoMsg:
@@ -213,6 +259,7 @@ def pet_info(pet: Pet, templates: GameTemplates, equip: Sequence[Item] = ()) -> 
     msg.maxHp = int(tpl.get("MaxHp", 0)) + 6 * msg.physi * pet.physi_apti // 1000 + msg.bagLiving
     for r in RESISTS:
         setattr(msg, f"{r}Resi", int(tpl.get(f"{r.capitalize()}Resi", 0)))
+    msg.fightingCapacity = battle_rating(msg)
     return complete(msg)
 
 
@@ -243,15 +290,40 @@ def pet_string(pet: Pet, templates: GameTemplates) -> str:
     return "|".join([*(",".join(map(str, part)) for part in (head, stats, resists)), m.followSkills, m.changeSkills])
 
 
+def new_sealed_pet(snap: PlayerSnapshot, templates: GameTemplates, seal: Row, bound: bool) -> Pet | None:
+    """Property1 identifies the exact species/tier/quality. Aptitude roll is reconstructed uniformly."""
+    if seal.get("SonType") != "306":
+        return None
+    tpl = templates.get("PetTempInfos", int(seal.get("Property1") or 0))
+    if tpl is None:
+        return None
+    def aptitude(field: str) -> int:
+        values = [int(v) for v in (tpl.get(field) or "0").split(",")]
+        return random.randint(min(values), max(values))
+
+    pet = Pet(
+        snap.character.id or 0, int(tpl["TemplateId"]), tpl.get("TemplateName") or "Sylph",
+        power_apti=aptitude("PowerApt"), intel_apti=aptitude("IntelApt"),
+        physi_apti=aptitude("PhysiApt"), armor_apti=aptitude("ArmorApt"),
+        growth_rate=int(tpl.get("GrowthRate") or 0),
+        follow_skills=tpl.get("FollowSkills") or "", change_skills=tpl.get("ChangeSkills") or "",
+        pos=max((p.pos for p in snap.pets), default=-1) + 1, is_bind=bound,
+    )
+    pet.quality = pet_star(pet, tpl)
+    sync_fast_key(pet, templates)
+    return pet
+
+
 def roster_full(snap: PlayerSnapshot) -> bool:
     """Sem vaga na lista (``petCount``): "You cannot accept the Sylph if your roster is full" (auctionFrame.helpPet)."""
     return len(snap.pets) >= BASE_SLOTS + rules.systems(snap).pet_slots
 
 
-def take_back(snap: PlayerSnapshot, pet: Pet) -> None:
+def take_back(snap: PlayerSnapshot, pet: Pet, templates: GameTemplates) -> None:
     """O Sylph do leilão entra na lista de ``snap`` (cancelou o anúncio ou pegou do correio), no fim da fila."""
     pet.character_id, pet.held = snap.character.id or 0, False
     pet.pos = max((p.pos for p in snap.pets), default=-1) + 1
+    auto_allocate_points(pet, templates)
     snap.pets.append(pet)
 
 
@@ -658,17 +730,9 @@ async def pet_op(s: GameSession, msg: pb.PlayerPetOpMsg) -> None:
             setattr(pet, attr, getattr(pet, attr) + n)
         changed = [pet]
     elif msg.opType == RESET_POINTS:
-        cost = int(rules.config(templates, "pet_reset_att", "100"))
-        if (
-            spent := ledger.pay(
-                c, cost, bind=msg.payType == 0, reason="pet_reset", ref=str(pet.id), now=s.ctx.clock.now()
-            )
-        ) is None:
-            s.log.info("8621 recusado: sem diamantes", pedido=str(msg))
-            return
-        for attr in ATTRS:
-            setattr(pet, attr, 0)
-        changed, paid = [pet, c, spent], True
+        # No manual allocation UI in this client; never charge for a useless reset.
+        s.log.info("8621 reset unavailable with automatic allocation", pedido=str(msg))
+        return
     elif msg.opType == FIGHT and (
         c.grades < int((templates.get("PetTempInfos", pet.template_id) or {}).get("NeedGrade", 0))
         or pet.grade > c.grades

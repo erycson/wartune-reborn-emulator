@@ -2,7 +2,10 @@ from pathlib import Path
 
 from tests.game.harness import logged_in
 from tests.game.test_shop import codes, me
-from wartune_server.domain.models import Item
+from wartune_server.domain.models import BagType, FashionBook, Item
+from wartune_server.game import campaign, rules
+from wartune_server.game.handlers.campaign import player_hero
+from wartune_server.game.handlers import fashion
 from wartune_server.protocol.messages import wartune_pb2 as pb
 
 CLOTH = 1120101  # Lover's Gown: roupa de moda (SonType 112, espaço 10), qualquer classe
@@ -67,10 +70,201 @@ async def test_dressing_room_saves_an_activated_look_on_the_worn_piece(tmp_path:
         g.client.send(8595, pb.FashionMsg(templateId=CLOTH))  # tipData03: é a vestida
         assert await g.idle() == []
 
+        cloth.random_skill = 8003
+        await g.server.services.characters.save(cloth)
         g.client.send(8595, pb.FashionMsg(templateId=ROBES))  # sem custo
         got = await g.until(115)
         assert codes(got) == [3, 150, 115] and cloth.template_id == ROBES
         assert pb.ItemMovedListMsg.FromString(got[-1].body).moved[0].item.templateId == ROBES
         saved = await g.server.services.characters.snapshot(g.user_id)
         assert [i.template_id for i in saved.items if i.id == cloth.id] == [ROBES]
+        assert next(i for i in saved.items if i.id == cloth.id).random_skill == 8003
         assert sorted((f.template_id, f.is_switch) for f in saved.fashions) == [(CLOTH, True), (ROBES, False)]
+
+
+async def test_battle_hide_clothing_preserves_wings_and_stats(tmp_path: Path) -> None:
+    async with logged_in(tmp_path, novice=19000) as g:
+        s = g.server.online.get(g.user_id)
+        assert s is not None and s.snapshot is not None and s.snapshot.leader is not None
+        snap = s.snapshot
+        leader = snap.leader
+        spec = {"player": {"livingId": 3, "pos": 4}}
+        snap.items.extend([
+            Item(g.user_id, tid, bag_type=BagType.HERO, object_id=leader.id, pos=pos)
+            for pos, tid in ((8, 1100101), (9, 1110101), (10, CLOTH), (11, 1090101))
+        ])
+        leader.hide_fashion = False
+        visible = player_hero(s, spec).msg
+        assert not visible.hide
+        assert visible.hairPath and visible.hatAvata == visible.hairPath
+        assert visible.fashionArmAvata and visible.fashionClothAvata and visible.wingAvata
+
+        leader.hide_fashion = True
+        hidden = player_hero(s, spec).msg
+        assert hidden.hide
+        assert not (hidden.hairPath or hidden.hatAvata or hidden.fashionArmAvata or hidden.fashionClothAvata)
+        assert hidden.wingAvata == visible.wingAvata
+        assert hidden.slotAvata == visible.slotAvata
+        assert hidden.clothAvate == visible.clothAvate
+        assert hidden.sp == visible.sp == 15
+        assert hidden.fightCapacity == visible.fightCapacity
+        assert hidden.maxHp == visible.maxHp
+
+        leader.hide_fashion = False
+        assert player_hero(s, spec).msg == visible
+
+
+async def test_fashion_rage_floor_and_pandora(tmp_path: Path) -> None:
+    async with logged_in(tmp_path, novice=19000) as g:
+        s = g.server.online.get(g.user_id)
+        assert s is not None and s.snapshot is not None and s.snapshot.leader is not None
+        snap = s.snapshot
+        leader = snap.leader
+        assert leader.id is not None
+        templates = s.ctx.templates
+        now = s.ctx.clock.now()
+        spec = {"player": {"livingId": 3, "pos": 4}}
+        hat = Item(g.user_id, 1100101, bag_type=BagType.HERO, object_id=leader.id, pos=8)
+        weapon = Item(g.user_id, 1110101, bag_type=BagType.HERO, object_id=leader.id, pos=9)
+        cloth = Item(g.user_id, CLOTH, bag_type=BagType.HERO, object_id=leader.id, pos=10)
+        wings = Item(g.user_id, 1090101, bag_type=BagType.HERO, object_id=leader.id, pos=11)
+        snap.items.extend([hat, weapon, cloth, wings, Item(g.user_id, CLOTH)])
+        assert rules.minimum_rage(snap, templates, now) == 15
+        for carried, expected in ((0, 15), (8, 15), (15, 15), (40, 40)):
+            s.hero_sp = carried
+            assert player_hero(s, spec).msg.sp == expected
+            assert s.hero_sp == carried
+
+        # Upgraded fashion replaces the default level rather than adding to it.
+        hat.random_skill = 6002
+        leader.hide_fashion = True
+        s.hero_sp = 0
+        assert player_hero(s, spec).msg.sp == 17
+        s.campaign = campaign.CampaignMap(1011, {}, (0, 0))
+        s.campaign.buffs = [1701]
+        assert player_hero(s, spec).msg.sp == 67
+        s.hero_sp = 80
+        assert player_hero(s, spec).msg.sp == 100
+        s.campaign.buffs.clear()
+
+        # Three slots of the Soulmaster set unlock the +30 floor; a legendary variant
+        # counts as the same slot, and an unequipped fourth item is irrelevant.
+        snap.items.extend([
+            Item(g.user_id, tid, bag_type=BagType.HERO, object_id=leader.id, pos=pos)
+            for pos, tid in enumerate((1993041, 1893043, 1993044), 1)
+        ])
+        snap.items.append(Item(g.user_id, 1993046))
+        s.hero_sp = 0
+        assert player_hero(s, spec).msg.sp == 47
+        cloth.bag_type = BagType.BAG
+        assert player_hero(s, spec).msg.sp == 42
+
+
+async def test_fashion_synthesis_upgrades_and_rerolls(tmp_path: Path, monkeypatch) -> None:
+    async with logged_in(tmp_path, novice=19000) as g:
+        snap = me(g)
+        templates = g.server.services.templates
+        snap.character.gold = 1000000
+        cloth = Item(g.user_id, CLOTH, bag_type=BagType.STORE, pos=0)
+        core = Item(g.user_id, fashion.WILDCARD, bag_type=BagType.STORE, pos=1, count=3)
+        snap.items.extend([cloth, core])
+        book = fashion.register(snap, templates, CLOTH)
+        await g.server.services.characters.save(snap.character, cloth, core, book)
+        monkeypatch.setattr(fashion.RNG, "randrange", lambda n: 0)
+        g.client.send(8594, pb.StoreReqMsg(operate=False))
+        result = pb.StoreRspMsg.FromString((await g.until(4487))[-1].body)
+        assert result.composeResult
+        upgraded = next(i for i in snap.items if i.bag_type == BagType.BAG and i.pos == result.pos)
+        assert fashion._level(templates, upgraded) == 2
+        assert core.count == 2
+        assert any(f.template_id == CLOTH for f in snap.fashions)
+        saved = await g.server.services.characters.snapshot(g.user_id)
+        assert any(i.id == upgraded.id and fashion._level(templates, i) == 2 for i in saved.items)
+
+        # At maximum level, reroll without dropping the level.
+        upgraded.random_skills = fashion._fashion_skills(templates, upgraded.template_id, 9)
+        upgraded.bag_type, upgraded.pos = BagType.STORE, 0
+        await g.server.services.characters.save(upgraded)
+        g.client.send(8594, pb.StoreReqMsg(operate=False))
+        result = pb.StoreRspMsg.FromString((await g.until(4487))[-1].body)
+        assert result.composeResult
+        rerolled = next(i for i in snap.items if i.bag_type == BagType.BAG and i.pos == result.pos)
+        assert fashion._level(templates, rerolled) == 9
+
+
+async def test_fashion_upgrade_skill_families(tmp_path: Path) -> None:
+    async with logged_in(tmp_path, novice=19000) as g:
+        templates = g.server.services.templates
+        for tid, expected in ((1100101, [6002]), (1110101, [7002]),
+                              (CLOTH, [8002]), (1090101, [5102, 5002])):
+            assert fashion._fashion_skills(templates, tid, 2) == expected
+
+
+def test_appraisal_skill_matches_slot_rank_and_stars(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from wartune_server.templates.repository import GameTemplates
+
+    bases = {"111": 5200, "110": 5250, "109": 5300, "112": 5350}
+    templates = GameTemplates({
+        "ItemTempInfos": [
+            {"TemplateId": str(int(son) * 10000 + rank), "MasterType": "1",
+             "SonType": son, "TransformId": str(rank)}
+            for son in bases for rank in range(1, 6)
+        ],
+        "SkillTempInfos": [
+            {"TemplateId": str(base + offset), "Grades": str(offset % 5 + 1)}
+            for base in bases.values() for offset in range(25)
+        ],
+    })
+    for son, base in bases.items():
+        for rank in range(1, 6):
+            tid = int(son) * 10000 + rank
+            for stars in range(1, 6):
+                assert fashion._appraisal_skill(templates, tid, stars) == base + (rank - 1) * 5 + stars - 1
+
+    weapon = 1110001  # S rank
+    assert fashion._appraisal_skill(templates, weapon, 0) is None
+    assert fashion._appraisal_skill(templates, 1110006, 1) is None
+    legacy = [
+        FashionBook(1, weapon, appraisal_skill=5209),  # five-star A strength on S weapon
+        FashionBook(1, 1110002, appraisal_skill=5359),  # five-star armor on A weapon
+        FashionBook(1, 1100003, appraisal_skill=5202),  # three-star strength on B helmet
+        FashionBook(1, 1090004, appraisal_skill=0),  # unidentified
+        FashionBook(1, 1120005, appraisal_skill=5374),  # already correct
+    ]
+    snap = SimpleNamespace(fashions=legacy)
+    assert fashion.repair_appraisals(snap, templates) == legacy[:3]
+    assert [b.appraisal_skill for b in legacy] == [5204, 5209, 5262, 0, 5374]
+    assert fashion.repair_appraisals(snap, templates) == []
+
+
+async def test_identification_is_guaranteed_gold_only_and_stops_at_five(tmp_path: Path) -> None:
+    from wartune_server.templates.fashion_balance import STAR_COST
+
+    async with logged_in(tmp_path, novice=19000) as g:
+        snap = me(g)
+        templates = g.server.services.templates
+        snap.character.grades = max(snap.character.grades, fashion.IDENTIFY_GRADE)
+        snap.character.gold = 6 * STAR_COST
+        book = FashionBook(g.user_id, CLOTH)
+        snap.fashions.append(book)
+        await g.server.services.characters.save(snap.character, book)
+
+        for stars in range(1, 6):
+            g.client.send(8781, pb.FashionMsg(templateId=CLOTH))
+            await g.until(4542)
+            assert book.appraisal_skill == fashion._appraisal_skill(templates, CLOTH, stars)
+            assert snap.character.gold == (6 - stars) * STAR_COST
+        g.client.send(8781, pb.FashionMsg(templateId=CLOTH))
+        await g.until(4542)
+        assert snap.character.gold == STAR_COST
+        saved = await g.server.services.characters.snapshot(g.user_id)
+        assert next(f.appraisal_skill for f in saved.fashions if f.template_id == CLOTH) == book.appraisal_skill
+
+        another = FashionBook(g.user_id, ROBES)
+        snap.fashions.append(another)
+        snap.character.gold = STAR_COST - 1
+        await g.server.services.characters.save(snap.character, another)
+        g.client.send(8781, pb.FashionMsg(templateId=ROBES))
+        await g.until(4542)
+        assert another.appraisal_skill == 0 and snap.character.gold == STAR_COST - 1

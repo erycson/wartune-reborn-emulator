@@ -8,11 +8,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+from ..domain import rank_periods
 from ..domain.errors import ConflictError, NotFoundError, ValidationError
 from ..domain.models import (
     OUT_OF_SNAPSHOT,
     Arena,
     ArenaRank,
+    BagType,
     Building,
     Castle,
     ChallengeLog,
@@ -24,7 +26,11 @@ from ..domain.models import (
     ConsortiaMember,
     FashionBook,
     Hero,
+    ItemLog,
     Job,
+    Mail,
+    MailAnnex,
+    MailType,
     MysteryShop,
     PlayerSnapshot,
     PlayerSystems,
@@ -40,7 +46,7 @@ from .clock import Clock, SystemClock
 
 NICK_MIN, NICK_MAX = 2, 14  # nomes de guilda
 # nome de personagem: (cliente) MainFigureView.loadCheckNickname e RenameView, 4 a 12 de StringUtils.checkStringLength
-NAME_MIN, NAME_MAX = 4, 12
+NAME_MIN, NAME_MAX = 2, 12
 NAME_TAKEN = "Character name already in use."  # (cliente) noviceII.node.AddUserNameFrame.describt07
 _FORBIDDEN = re.compile(r"[<>&\"'|\\/%\s]")
 
@@ -218,7 +224,8 @@ class CharacterService:
             mystery = await uow.by_character(MysteryShop, character_id)
             orders = await uow.orders.by_character(character_id)
             lands = await uow.lands.by_character(character_id)
-            events = await uow.events.by_character(character_id)
+            # Ranking period counters are transaction-owned, not mutable session state.
+            events = [e for e in await uow.events.by_character(character_id) if not e.key.startswith(rank_periods.PREFIX)]
             pawns = await uow.pawns.by_character(character_id)
             stars = await uow.stars.by_character(character_id)
             pets = [p for p in await uow.pets.by_character(character_id) if not p.held]  # à venda: fora da lista
@@ -259,6 +266,80 @@ class CharacterService:
             wild_boxes,
         )
 
+    async def gm_set_level(self, character_id: int, server_id: int, level: int) -> None:
+        """Raise (or repair) a GM-edited level using the leader's actual progression."""
+        from ..game import castle, rules
+
+        floors = {1: 0, **dict(rules.grade_steps(self._templates))}
+        if level not in floors:
+            raise ValidationError("nível inválido")
+        snap = await self.snapshot(character_id)
+        c, leader = snap.character, snap.leader
+        if c.server_id != server_id or not c.active or leader is None:
+            raise ValidationError("personagem inativo ou de outro servidor")
+        if level < leader.grades:
+            raise ValidationError("reduzir o nível do herói não é suportado")
+        # A legacy portal edit may have changed only character.grades. Base growth
+        # belongs to the leader's actual level, not that potentially stale value.
+        c.grades = leader.grades
+        total = max(c.total_gp, floors[level]) if level == max(
+            (g for g, floor in floors.items() if floor <= c.total_gp), default=1
+        ) else floors[level]
+        rules.add_gp(snap, self._templates, total - c.total_gp)
+        if c.grades != level or leader.grades != level:
+            raise ValidationError("não foi possível sincronizar o nível")
+        changed = castle.ensure(snap, self._templates, self._clock.now())
+        await self.save(c, leader, *snap.pawns, *changed)
+
+    async def gm_grant_item(
+        self, character_id: int, server_id: int, template_id: int, count: int, bound: bool, gm: str
+    ) -> list[Mail]:
+        """Create valid item stacks in system mail, atomically with the GM audit records."""
+        from ..game import bag
+
+        row = self._templates.get("ItemTempInfos", template_id)
+        if template_id <= 0 or row is None or not 1 <= count <= 100_000:
+            raise ValidationError("item ou quantidade inválida")
+        top = bag.max_count(self._templates, template_id)
+        if (count + top - 1) // top > 500:
+            raise ValidationError("máximo de 500 pilhas por envio")
+        snap = await self.snapshot(character_id)
+        if snap.character.server_id != server_id or not snap.character.active:
+            raise ValidationError("personagem inativo ou de outro servidor")
+        now = self._clock.now()
+        name = row.get("TemplateName", str(template_id))
+        mails: list[Mail] = []
+
+        async def insert(uow: UnitOfWork) -> None:
+            remaining = count
+            while remaining:
+                mail = Mail(
+                    character_id, now, "GM Item Grant", "Items granted by a game administrator.",
+                    mail_type=MailType.SYSTEM, send_type=2,
+                )
+                await uow.save(mail)
+                await uow.flush()
+                mails.append(mail)
+                subtotal = 0
+                for slot in range(1, 6):
+                    if not remaining:
+                        break
+                    n = min(top, remaining)
+                    item = bag.new_item(snap, self._templates, template_id, n, binds=bound)
+                    item.bag_type = BagType.MAIL
+                    await uow.save(item)
+                    await uow.flush()
+                    await uow.save(MailAnnex(mail.id or 0, slot, template_id, n, item_id=item.id or 0))
+                    remaining -= n
+                    subtotal += n
+                await uow.save(ItemLog(
+                    character_id, template_id, subtotal, "gm_grant",
+                    f"gm:{gm};mail:{mail.id};bound:{int(bound)};{name}", now,
+                ))
+
+        await self.write(insert)
+        return mails
+
     async def read[T](self, query: Callable[[UnitOfWork], Awaitable[T]]) -> T:
         """Consulta avulsa numa transação só de leitura (outros jogadores, correio, busca)."""
         async with self._uow() as uow:
@@ -292,7 +373,13 @@ class CharacterService:
         async with self._uow() as uow:
             for entity in delete:
                 await uow.delete(entity)
+            recorded: set[int] = set()
             for entity in entities:
+                if isinstance(entity, Character) and entity.id is not None and entity.id not in recorded:
+                    recorded.add(entity.id)
+                    before = await uow.characters.get(entity.id)
+                    if before is not None:
+                        await rank_periods.record(uow, before, entity, self._clock.now())
                 await uow.save(entity)
             for r in ranks:
                 await uow.arena.set_rank(r.character_id, r.rank)

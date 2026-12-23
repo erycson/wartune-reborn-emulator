@@ -100,8 +100,8 @@ PET_EQUIP_STATS |= {"MagicDefence": "bagMagicdefence", "Live": "bagLiving"}
 def pet_equipment(items: Sequence[Item], templates: GameTemplates) -> dict[str, int]:
     """``bag*`` do mascote pelas peças vestidas (bolsa 26): atributo do template + encantamento
     (``GoodsHelp.getPetEquipStrengAddition``: ``int(base × 1,08^g − base)``) + Almas engastadas + atributos sorteados.
-    ponytail: o total é dedução (o cliente só lê o pronto). Na luta o mascote em batalha (``campaign.fighting_pet``)
-    soma a vida (``maxHp`` do 4540) e o ataque; o torneio de fadas (``arena.pet_unit`` do 8724) não."""
+    ponytail: o total é dedução (o cliente só lê o pronto). Owned Sylphs use these bonuses
+    in both regular combat and the Sylph tournament."""
     out = dict.fromkeys(PET_EQUIP_STATS.values(), 0)
     for item in items:
         row = templates.get("ItemTempInfos", item.template_id) or {}
@@ -130,10 +130,16 @@ def equipment(snap: PlayerSnapshot, templates: GameTemplates) -> list[Row]:
         for gem in item.joins:
             if gem > 0 and (stone := templates.get("ItemTempInfos", gem)) is not None:
                 rows.append(engraved(stone, snap.character.store_grade))
-    # moda identificada: o livro inteiro soma, vestida ou não (cliente FashionModel.getIdentityedProperties)
-    for book in snap.fashions if leader is not None else []:
-        if book.appraisal_skill and (bonus := templates.get("SkillPropertyTempInfos", book.appraisal_skill)):
-            rows.append(bonus)
+    # Clothing collection: +1 primary stat per earned star, capped per attribute.
+    if leader is not None:
+        from ..templates.fashion_balance import capped_bonuses
+
+        clothing = capped_bonuses(
+            (templates.get("ItemTempInfos", book.template_id) or {}, book.appraisal_skill)
+            for book in snap.fashions
+        )
+        if clothing:
+            rows.append(clothing)
     # gemas da guarda de batalha: as resistências (FireResi..DarkResi, ReduceResi) do template de cada uma
     for gems in guard(snap.systems).values() if leader is not None and snap.systems is not None else []:
         rows += [row for gem in gems if gem > 0 and (row := templates.get("ItemTempInfos", gem)) is not None]
@@ -174,6 +180,127 @@ def avatar(snap: PlayerSnapshot, templates: GameTemplates, son_type: str) -> str
         ),
         "",
     )
+
+
+def equipment_set_skills(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> list[int]:
+    """Unlocked set skills, counting normal and legendary versions as the same slot."""
+    leader = snap.leader
+    if leader is None:
+        return []
+    ids = {
+        item.template_id for item in snap.items
+        if item.bag_type in (BagType.HERO, BagType.HONOR)
+        and item.object_id == leader.id and not item.expired(now)
+    }
+    skills = []
+    for row in templates.rows("SuiteTempInfos"):
+        count = sum(
+            any(int(row.get(key) or 0) in ids for key in (f"Template{i}", f"Template{i}s"))
+            for i in range(1, 9)
+        )
+        for i in range(1, count + 1):
+            if skill := int(row.get(f"Property{i}") or 0):
+                skills.append(skill)
+    return skills
+
+
+def equipment_combat_bonuses(
+    snap: PlayerSnapshot, templates: GameTemplates, now: datetime, *, pvp: bool = False
+) -> tuple[int, int]:
+    """Flat damage per hit and rage per action from unlocked passive set buffers."""
+    damage, rage = 0, 0
+    seen: set[int] = set()
+    for skill in equipment_set_skills(snap, templates, now):
+        row = templates.get("SkillTempInfos", skill) or {}
+        if row.get("UseWay") != "2" or (row.get("ProperType") == "1" and not pvp):
+            continue
+        for raw in filter(None, row.get("BufferIds", "").split(",")):
+            bid = int(raw)
+            if bid in seen:
+                continue
+            seen.add(bid)
+            buf = templates.get("SkillBufferTempInfos", bid, key="Id") or {}
+            value = int(buf.get("AttackValue") or 0)
+            name = buf.get("BufferName", "").casefold()
+            kind = buf.get("AttackType")
+            if kind == "23":
+                continue
+            if kind in {"20", "40"} or "damage dealt" in name:
+                damage += max(0, value)
+            elif (kind == "6" and buf.get("AttackWay") == "1") or (
+                "rage" in name and "action" in name
+            ):
+                rage += max(0, value)
+    return damage, rage
+
+
+def will_destroyer_percent(snap: PlayerSnapshot, templates: GameTemplates) -> int:
+    """Special astrals refer directly to a buffer, whose tooltip value scales with grade."""
+    result = 0
+    for star in snap.stars:
+        if star.bag_type != StarBag.EQUIP:
+            continue
+        row = templates.get("starTempInfos", star.template_id) or {}
+        raw = row.get("DefaultSkill") or ""
+        if not raw.isdigit():
+            continue
+        buf = templates.get("SkillBufferTempInfos", int(raw), key="Id") or {}
+        name = " ".join((row.get("TemplateName", ""), row.get("Description", ""),
+                         buf.get("BufferName", ""))).casefold()
+        if not ("will destroyer" in name or "disable crit" in name or "禁暴" in name
+                or "意志摧毁" in name or "意志摧毀" in name):
+            continue
+        field = re.search(r"\{(\w+)\}", buf.get("BufferName", ""))
+        value = abs(int(buf.get(field.group(1)) or 0)) if field else abs(int(buf.get("ValuePercent") or 0))
+        if not value:
+            value = abs(int(buf.get("AttackValue") or 0))
+        result = max(result, value * star.grade)
+    return result
+
+
+def minimum_rage(snap: PlayerSnapshot, templates: GameTemplates, now: datetime, *, pvp: bool = False) -> int:
+    """Starting-rage floor from equipped fashion and unlocked equipment set bonuses.
+
+    Fashion uses randomSkill1 if valid, otherwise the first DefaultSkill (client FashionComposeView).
+    SuiteTempInfo.existCount counts each normal/legendary slot once. Only passive buffers of type 23
+    contribute; other set effects and PvP-only skills outside PvP are deliberately excluded.
+    """
+    leader = snap.leader
+    if leader is None:
+        return 0
+    equipped = [
+        item for item in snap.items
+        if item.bag_type in (BagType.HERO, BagType.HONOR)
+        and item.object_id == leader.id and not item.expired(now)
+    ]
+    skills: list[int] = []
+    for item in equipped:
+        row = templates.get("ItemTempInfos", item.template_id) or {}
+        if row.get("SonType") not in (HAT, FASHION_ARM, FASHION_CLOTH):
+            continue
+        skill = item.random_skill
+        if not templates.get("SkillTempInfos", skill):
+            skill = int((row.get("DefaultSkill") or "0").split(",")[0])
+        if skill:
+            skills.append(skill)
+
+    skills.extend(equipment_set_skills(snap, templates, now))
+
+    rage = 0
+    seen: set[int] = set()
+    for skill in skills:
+        row = templates.get("SkillTempInfos", skill) or {}
+        if row.get("UseWay") != "2" or (row.get("ProperType") == "1" and not pvp):
+            continue
+        for raw in filter(None, row.get("BufferIds", "").split(",")):
+            buffer_id = int(raw)
+            if buffer_id in seen:
+                continue
+            buf = templates.get("SkillBufferTempInfos", buffer_id, key="Id") or {}
+            if buf.get("AttackType") == "23":
+                rage += int(buf.get("AttackValue") or 0)
+                seen.add(buffer_id)
+    return rage
 
 
 def systems(snap: PlayerSnapshot) -> PlayerSystems:
@@ -289,7 +416,11 @@ def leader_stats(snap: PlayerSnapshot, templates: GameTemplates, now: datetime |
     leader = snap.leader
     assert leader is not None
     potions = buffs.stat_bonuses(snap, templates, now) if now is not None else []
+    from . import marriage_ring, titles  # titles uses rules for ranking/class helpers
+
     bonuses = equipment(snap, templates) + star_bonuses(snap, templates) + potions
+    bonuses.extend(titles.stat_bonuses(snap, templates, now))
+    bonuses.extend(marriage_ring.stat_bonuses(snap, templates))
     if mount := mount_stats(snap, templates):
         bonuses.append({k: str(v) for k, v in mount.items()})
     skills = guild_skills(snap.character, templates)
@@ -401,13 +532,23 @@ def quest_event(snap: PlayerSnapshot, templates: GameTemplates, kind: int, para1
     """Avança, em cada missão aberta, cada linha de QuestCondictionInfos com CondictionType ``kind`` e Para1
     que casa (0 = qualquer; em ``EXACT_PARA1`` tem que ser igual; em ``MIN_CONDITIONS`` o ``para1`` (grau
     atingido) tem que passar do Para1). A linha N grava no contador condition_N. Tipos de contagem somam
-    ``value``; os de nível (``LEVEL_CONDITIONS``) e de grau guardam o maior."""
+    ``value``; os de nível (``LEVEL_CONDITIONS``) e de grau guardam o maior.
+    Pawn kills also match SonType (quest 510 targets family 2130, not individual undead templates)."""
+    family = None
+    if kind == PAWN_KILL_CONDITION:
+        pawn = templates.get("PawnTempInfos", para1) or {}
+        family = int(pawn.get("SonType") or 0) or None
     changed = []
     for q in snap.quests:
         if q.completed:
             continue
         for k, cond in enumerate(conditions(templates, q.template_id)):
-            if int(cond["CondictionType"]) != kind or not _para1_ok(kind, cond["Para1"], para1):
+            if int(cond["CondictionType"]) != kind:
+                continue
+            if not (
+                _para1_ok(kind, cond["Para1"], para1)
+                or (family is not None and _para1_ok(kind, cond["Para1"], family))
+            ):
                 continue
             old = progress_of(q, k)
             new = max(old, value) if kind in LEVEL_CONDITIONS | MIN_CONDITIONS else old + value
@@ -453,7 +594,7 @@ SEMINARY_CONDITION = 57  # bênção do seminário (8489)
 CAMPAIGN_CONDITION = 14  # passar a campanha Para1 (CampaignId, ex. 70 -> 1001); (visto) inglês #1098 -> #1103
 # (visto) tempinfos: a 80 pede o chefe 1011 ('Wulfgar') na campanha 1001 (Para3); (visto) inglês #1513: o 112 do chefe
 HERO_KILL_CONDITION = 26  # matar o chefe Para1 (GameHeroTemp); Para3 = campanha
-# (dedução) 25 conta os soldados do lado 2 da batalha vencida pelo tempId; nenhuma missão de 25 aponta para a 1001
+# 25 counts defeated enemy pawns by TemplateId or SonType (quest 510 uses family 2130).
 PAWN_KILL_CONDITION = 25  # matar Para2 soldados do tipo Para1 (PawnTempInfos) numa campanha
 SOLO_CONDITION = 31  # passar cena com Para1 jogadores (Campaigns.Capacity); (visto) tempinfos: 313 = 1, 371 = 2
 # Os de nível guardam o maior valor: evoluir tropa até Para2 (10) e os que o cliente confere pelo estado
@@ -557,7 +698,13 @@ def quest_goods_wanted(snap: PlayerSnapshot, templates: GameTemplates, template_
     os 5"."""
     quests = {
         int(c["TemplateId"])
-        for c in templates.find("QuestCondictionInfos", CondictionType=27, Para1=template_id, Para3=campaign_id)
+        for condition_type in (27, 28)
+        for c in templates.find(
+            "QuestCondictionInfos",
+            CondictionType=condition_type,
+            Para1=template_id,
+            Para3=campaign_id,
+        )
     }
     return not quests or any(q.template_id in quests and not q.completed for q in snap.quests)
 
@@ -681,6 +828,16 @@ def skill_points(hero: Hero, templates: GameTemplates, script: str) -> int:
 
 def active_script(hero: Hero) -> str:
     return hero.skill_script2 if hero.skill_index == 1 else hero.skill_script
+
+
+HOLY_SEAL_SKILLS = {1: 10011, 2: 20011, 3: 30011}
+
+def combat_skills(hero: Hero, job: int, templates: GameTemplates) -> list[int]:
+    skills = [int(x) for x in active_script(hero).split(",") if x]
+    seal = HOLY_SEAL_SKILLS.get(job_type(job))
+    if hero.grades >= 50 and seal and templates.get("SkillTempInfos", seal):
+        skills.append(seal)
+    return list(dict.fromkeys(skills))
 
 
 def refresh_skill_point(hero: Hero, templates: GameTemplates) -> None:
@@ -983,6 +1140,9 @@ def quest_rewards(
         for g in templates.find("QuestGoods", TemplateId=template_id)
         if int(g.get("ToJob", "0")) in (0, jt)
     ]
+    # Starter seal for Seeking the Legend; the extracted QuestGoods omits this reward.
+    if template_id == 920 and not any(tid == 3062001 for tid, _ in goods):
+        goods.append((3062001, 1))
     return row, goods
 
 

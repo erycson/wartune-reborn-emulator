@@ -83,6 +83,8 @@ class GameHttpApi:
         r.add_route("*", "/visualizeregister", self.register)
         r.add_post("/updateplayernovice", self.novice)
         r.add_route("*", "/flashversionservlet", self.plain_true)
+        r.add_get("/logReuest", self.client_log)
+        r.add_post("/logReuest", self.client_log)
         r.add_post("/maillist", self.mail_list)  # EmailManager.getMailList
         r.add_route("*", "/nicknamecheck", self.nickname_check)  # RenameView, antes do 8345
         r.add_post("/questionreplaylist", self.empty_list)  # CustomerServiceManager: respostas do suporte
@@ -90,6 +92,8 @@ class GameHttpApi:
         if self._d.settings.gm_secret:  # sem segredo a rota nem existe (a porta é pública)
             r.add_post("/gm/kick", self.gm_kick)
             r.add_post("/gm/ban", self.gm_ban)
+            r.add_post("/gm/grant-item", self.gm_grant_item)
+            r.add_post("/gm/set-level", self.gm_set_level)
 
     # -- jogo --------------------------------------------------------------------------
     async def crossdomain(self, _: web.Request) -> web.Response:
@@ -196,6 +200,60 @@ class GameHttpApi:
             return web.json_response({"ok": False, "error": "a sessão não terminou a tempo"}, status=503)
         log.info("conta banida" if banned else "conta desbanida", conta=account_id)
         return web.json_response({"ok": True})
+
+    async def gm_set_level(self, request: web.Request) -> web.Response:
+        """Set a character's level through normal progression after disconnecting it."""
+        if not self._gm_allowed(request):
+            return web.json_response({"ok": False, "error": "segredo inválido"}, status=403)
+        try:
+            params = await _params(request)
+            character_id = _int(params, "character_id")
+            level = _int(params, "level")
+            await self._d.online.kick(character_id)
+            await self._d.characters.gm_set_level(character_id, self._d.settings.server_id, level)
+        except ValidationError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except NotFoundError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=404)
+        except TimeoutError:
+            return web.json_response({"ok": False, "error": "a sessão não terminou a tempo"}, status=503)
+        log.info("GM level set", player=character_id, level=level)
+        return web.json_response({"ok": True, "level": level})
+
+    async def gm_grant_item(self, request: web.Request) -> web.Response:
+        """GM-only mailbox delivery; no live inventory mutation or kick."""
+        if not self._gm_allowed(request):
+            return web.json_response({"ok": False, "error": "segredo inválido"}, status=403)
+        try:
+            params = await _params(request)
+            character_id = _int(params, "character_id")
+            template_id = _int(params, "template_id")
+            count = _int(params, "count")
+            bound = _int(params, "bound")
+            gm = params.get("gm", "").strip()
+            if bound not in (0, 1) or not gm or len(gm) > 100:
+                raise ValidationError("parâmetros GM inválidos")
+            mails = await self._d.characters.gm_grant_item(
+                character_id, self._d.settings.server_id, template_id, count, bool(bound), gm,
+            )
+        except ValidationError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except NotFoundError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=404)
+        for mail in mails:
+            mailbox.notify(self._d.online, mail)
+        return web.json_response({"ok": True, "mail_ids": [mail.id for mail in mails]})
+
+    async def client_log(self, request: web.Request) -> web.Response:
+        """Legacy Flash launcher telemetry; the client ignores the response body."""
+        params = await _params(request)
+        log.warning(
+            "client_startup_error",
+            peer=request.remote,
+            level=params.get("level", "")[:32],
+            detail=params.get("text", "")[:8192],
+        )
+        return web.Response(text="true")
 
     async def plain_true(self, _: web.Request) -> web.Response:
         return web.Response(text="true")

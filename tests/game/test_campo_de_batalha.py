@@ -146,16 +146,37 @@ async def test_8633_mina_com_carrinho_e_coleta(tmp_path: Path) -> None:
         assert (tram.activeTime, tram.count, tram.multiple) == (15 * 60, 2, 2)
         enter = _body(got, 21, pb.RoomEnterMsg).player[0]  # 183522 #6034
         assert (enter.curPosX, enter.curPosY) == bf.START == (167, 183)
+        nodes = _body(got, 127, pb.CampaignNodeListMsg)
+        dispenser = next(n for n in nodes.node if n.nodeId == 3000003)
+        # 92 is FALL_CHEST, which never sends the arrival request from the Flash client.
+        assert (dispenser.masterType, dispenser.sonType, dispenser.resource) == (61, 2352, 2)
+        assert dispenser.param3 == warfield.CART_BODY
+        option, description = dispenser.param3.split("|", 1)
+        assert option == "Get Minecart" and description.strip()
         g.client.send(5125, pb.CampaignReqMsg(paraInt1=3000003, paraBool1=True))  # carrinho
-        assert _body(await g.idle(), 29, pb.CampaignConfirmMsg).mapId == bf.MINE
-        g.client.send(5033, pb.CampaignReqMsg(paraInt1=65, paraInt2=3000003, paraBool1=True))
+        dialog = _body(await g.idle(), 29, pb.CampaignConfirmMsg)
+        assert (dialog.mapId, dialog.nodeId, dialog.type) == (bf.MINE, dispenser.nodeId, 5)
+        assert dialog.body == dispenser.param3
+        # MineralDialogFrame uses the map and runtime node ID from the confirmation.
+        g.client.send(5033, pb.CampaignReqMsg(paraInt1=dialog.mapId, paraInt2=dialog.nodeId, paraBool1=False))
+        assert await g.idle() == []
+        assert g.user_id not in s.ctx.warfields.carts
+        g.client.send(5033, pb.CampaignReqMsg(paraInt1=dialog.mapId, paraInt2=dialog.nodeId, paraBool1=True))
         assert _texts(await g.idle()) == [warfield.CART_GOT]
-        g.client.send(5033, pb.CampaignReqMsg(paraInt1=65, paraInt2=3000003, paraBool1=True))
+        g.client.send(5033, pb.CampaignReqMsg(paraInt1=dialog.mapId, paraInt2=dialog.nodeId, paraBool1=True))
         assert _texts(await g.idle()) == [warfield.CART_HAS]
-        g.client.send(5125, pb.CampaignReqMsg(paraInt1=3000006, paraBool1=True))  # coleta
-        assert 143 in _codes(await g.idle())
-        g.client.send(5032, pb.CallBackReqMsg(mapId=bf.MINE, nodeId=3000006, cmd=2))
-        assert _texts(await g.idle()) == ["Collection complete. (4 / 5) collections remaining."]
+        # The visible deposit (2351) and the existing pile both use the collection action.
+        ore = next(n for n in nodes.node if n.sonType == 2351)
+        assert ore.nodeId == 3000009
+        for picks, node_id in enumerate((ore.nodeId, 3000006), start=1):
+            g.client.send(5125, pb.CampaignReqMsg(paraInt1=node_id, paraBool1=True))
+            movie = _body(await g.idle(), 143, pb.PlayerMovieMsg)
+            assert (movie.movieTargetType, movie.targetId, movie.movieType) == (0, node_id, "COLLECTION")
+            g.client.send(5032, pb.CallBackReqMsg(mapId=bf.MINE, nodeId=node_id, cmd=2))
+            got = await g.idle()
+            car = _body(got, 4548, pb.TramcarInfoMsg).carInfo[0]
+            assert (car.pickCount, car.minerals) == (picks, picks * 20)
+            assert _texts(got) == [f"Collection complete. ({5 - picks} / 5) collections remaining."]
 
 
 async def test_4185_leva_o_caminho_a_quem_esta_no_mesmo_mapa(tmp_path: Path) -> None:
@@ -177,10 +198,31 @@ def test_pvp_perde_15_por_cento_e_ganha_20_mais_1_a_cada_20() -> None:
     assert [bf.pvp_gain(n) for n in (100, 115, 127, 30, 72)] == [25, 25, 26, 21, 23]
 
 
-def test_4002_tem_guardioes_vivos_do_time_2_e_o_4005_nao() -> None:
-    alive = {n % 1000 for n, node in bf.field_nodes(4002).items() if node["masterType"] == 42 and node["state"] == 1}
-    assert alive == {13, 14, 15, 16, 17, 18}
-    assert not [n for n in bf.field_nodes(4005).values() if n["masterType"] == 42 and n["state"] == 1]
+def test_all_fields_spawn_guardians() -> None:
+    for cid in bf.FIELDS:
+        assert {n % 1000 for n, node in bf.field_nodes(cid).items()
+                if node["masterType"] == 42 and node["state"] == 1} == set(range(13, 25))
+
+
+async def test_guardian_alert_waits_for_arrival(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bf.random, "choice", lambda sides: sides[-1])
+    async with logged_in(tmp_path, novice=30001, clock=FakeClock(IN_4007)) as g:
+        await _at_field(g, 4007)
+        s = g.server.online.get(g.user_id)
+        assert s is not None and s.campaign is not None
+        s.campaign.pos = (133, 66)
+        camp = 4007021
+        g.client.send(8196, pb.NodeLockReqMsg(nodeId=camp, lock=True))
+        got = await g.idle()
+        assert 4105 in _codes(got) and 157 not in _codes(got)
+        g.client.send(8196, pb.NodeLockReqMsg(nodeId=camp, lock=False))
+        assert 4122 in _codes(await g.idle())
+        g.client.send(5125, pb.CampaignReqMsg(paraInt1=camp, paraBool1=True))
+        assert 157 not in _codes(await g.idle())
+        g.client.send(8196, pb.NodeLockReqMsg(nodeId=camp, lock=True))
+        assert 4105 in _codes(await g.idle())
+        g.client.send(5125, pb.CampaignReqMsg(paraInt1=camp, paraBool1=True))
+        assert 157 in _codes(await g.idle())
 
 
 def test_lados_e_vencedor_pelos_pontos_do_lado() -> None:

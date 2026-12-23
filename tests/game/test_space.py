@@ -2,7 +2,9 @@ import asyncio
 from pathlib import Path
 
 from tests.game.harness import logged_in
-from wartune_server.domain.models import Item
+from tests.test_end_to_end import FakeFlashClient
+from wartune_server.domain.models import BagType, Item
+from wartune_server.game import space
 from wartune_server.protocol import Packet
 from wartune_server.protocol.messages import wartune_pb2 as pb
 
@@ -33,9 +35,17 @@ async def test_players_see_each_other_in_the_sky_city(tmp_path: Path) -> None:
         assert [(p.x, p.y) for p in moved.players[0].path] == [(73, 74), (80, 74)]
         assert _of(await a.idle(), 4594) == []  # sem eco
 
-        b.client.send(8688, pb.SimplePropertyMsg(param1=10000))
-        back = pb.RoomEnterMsg.FromString((await b.until(4606))[-1].body)
-        assert back.player[0].playerId == b.user_id
+        # Quest links use 8688 even if the client's Sky City model was disposed
+        # while the server still remembers the player in the shared space.
+        for _ in range(2):
+            b.client.send(8688, pb.SimplePropertyMsg(param1=10000))
+            got = await b.idle()
+            assert [p.code for p in got if p.code in (4595, 4606, 4597, 4594)] == [4595, 4606, 4597, 4594]
+            for code in (4595, 4606):
+                [back] = [pb.RoomEnterMsg.FromString(x) for x in _of(got, code)]
+                assert back.player[0].playerId == b.user_id
+                assert back.player[0].campaignId == 10000
+            assert _of(await a.idle(), 4597) == []  # no duplicate arrival announcement
 
         # relogin: a sessão anterior some (4607) antes da nova aparecer, já na posição de entrada
         a2 = await a.connect()
@@ -55,6 +65,8 @@ async def test_tutorial_players_are_not_in_the_sky_city(tmp_path: Path) -> None:
     async with logged_in(tmp_path, novice=0) as a:
         b = await a.join("bruxa")
         assert _of(await b.idle(), 4595) == [] and _of(await a.idle(), 4597) == []
+        a.client.send(8688, pb.SimplePropertyMsg(param1=10000))
+        assert not any(p.code in (4595, 4606) for p in await a.idle())
 
 
 async def test_login_before_the_end_of_the_tutorial_has_no_sky_city(tmp_path: Path) -> None:
@@ -154,9 +166,114 @@ async def test_space_nodes_and_pet_island(tmp_path: Path) -> None:
         assert _of(await a.idle(), 4606) == []
 
         c.send(5025, pb.RoomExitMsg(msg=""))  # botão de sair
-        back = [pb.RoomEnterMsg.FromString(x) for x in _of(await a.idle(), 4606)]
-        assert back and back[0].player[0].campaignId == 10000 and session.campaign is None
+        got = await a.idle()
+        assert [p.code for p in got if p.code in (4595, 4606, 4597, 4594)] == [4595, 4606, 4597, 4594]
+        for code in (4595, 4606):
+            [back] = [pb.RoomEnterMsg.FromString(x) for x in _of(got, code)]
+            assert back.player[0].campaignId == 10000
+            assert back.player[0].playerId == a.user_id
+        assert session.campaign is None
         assert _of(await b.idle(), 4597) != []
 
         c.send(8689, pb.SimplePropertyMsg())
         assert _of(await b.idle(), 4607) != []
+
+async def test_sky_city_login_preserves_fashion_and_visibility(tmp_path: Path, monkeypatch) -> None:
+    async with logged_in(tmp_path, novice=33000) as a:
+        b = await a.join("bruxa")
+        await a.idle()
+        await b.idle()
+        session = a.server.online.get(a.user_id)
+        assert session is not None and session.snapshot is not None and session.snapshot.leader is not None
+        snap = session.snapshot
+        leader = snap.leader
+        items = [
+            Item(a.user_id, tid, bag_type=BagType.HERO, object_id=leader.id, pos=pos)
+            for pos, tid in ((8, 1100101), (9, 1110101), (10, 1120101), (11, 1090101))
+        ]
+        snap.items.extend(items)
+        await a.server.services.characters.save(*items)
+        templates = a.server.services.templates
+        expected = tuple(templates.get("ItemTempInfos", i.template_id)["Avata"] for i in items)
+        assert all(expected)
+
+        def check_appearance(msg, hidden: bool) -> None:
+            assert (msg.hat, msg.fashionArm, msg.fashionCloth, msg.wing) == expected
+            assert msg.hide == hidden
+
+        # The harness consumes the initial login packets. Capture the actual
+        # socket responses before they are discarded by connect().
+        login_packets: list[Packet] = []
+        original_until = FakeFlashClient.until
+
+        async def capture_until(client, code):
+            packets = await original_until(client, code)
+            if code == 4776:
+                login_packets.extend(packets)
+            return packets
+
+        monkeypatch.setattr(FakeFlashClient, "until", capture_until)
+        for hidden in (False, True):
+            session = a.server.online.get(a.user_id)
+            assert session is not None and session.snapshot is not None and session.snapshot.leader is not None
+            session.snapshot.leader.hide_fashion = hidden
+            await a.server.services.characters.save(session.snapshot.leader)
+            login_packets.clear()
+            a = await a.connect()
+
+            [created] = [pb.RoomEnterMsg.FromString(x) for x in _of(login_packets, 4595)]
+            check_appearance(created.player[0], hidden)
+            [look] = [pb.HeroEquUpdatedMsg.FromString(x) for x in _of(login_packets, 149)]
+            check_appearance(look, hidden)
+
+            # Other players receive a member packet followed by an appearance
+            # update. Neither may clear clothing or reset the saved hide flag.
+            got = await b.idle()
+            [present] = [pb.RoomEnterMsg.FromString(x) for x in _of(got, 4597)]
+            assert present.player[0].playerId == a.user_id
+            check_appearance(present.player[0], hidden)
+            [look] = [pb.HeroEquUpdatedMsg.FromString(x) for x in _of(got, 149)]
+            assert look.playerId == a.user_id
+            check_appearance(look, hidden)
+
+            await a.idle()
+            a.client.send(8688, pb.SimplePropertyMsg(param1=10000))
+            got = await a.idle()
+            for code in (4595, 4606):
+                [back] = [pb.RoomEnterMsg.FromString(x) for x in _of(got, code)]
+                check_appearance(back.player[0], hidden)
+
+            session = a.server.online.get(a.user_id)
+            assert session is not None
+            space.refresh_look(session)
+            [look] = [pb.HeroEquUpdatedMsg.FromString(x) for x in _of(await b.idle(), 149)]
+            check_appearance(look, hidden)
+
+
+async def test_atoll_gate_round_trip(tmp_path: Path) -> None:
+    from wartune_server.game.handlers.space import enter_pet_island
+
+    async with logged_in(tmp_path, novice=33000) as g:
+        session = g.server.online.get(g.user_id)
+        assert session is not None and session.snapshot is not None
+        session.snapshot.character.grades = 50
+        enter_pet_island(session, 20001)
+        await g.idle()
+        for gate, target, pos, hero in (
+            (2000102, 20002, (40, 148), 75104),
+            (2000202, 20003, (96, 176), 75101),
+            (2000341, 20004, (34, 172), 75103),
+            (2000401, 20003, (141, 24), 75101),
+            (2000301, 20002, (162, 15), 75104),
+            (2000201, 20001, (150, 11), 75102),
+        ):
+            g.client.send(5125, pb.CampaignReqMsg(paraInt1=gate))
+            got = await g.idle()
+            assert pb.RoomCreatedMsg.FromString(_of(got, 125)[0]).room.campaignId == target
+            assert session.campaign is not None
+            assert (session.campaign.map_id, session.campaign.pos) == (target, pos)
+            assert any(n["masterType"] == 91 and n["heroTempId"] == hero
+                       for n in session.campaign.nodes.values())
+            g.client.send(5035, pb.LoginStateMsg(state=4))
+            got = await g.idle()
+            assert _of(got, 127)

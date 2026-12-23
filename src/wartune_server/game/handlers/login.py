@@ -20,6 +20,7 @@ from ...protocol.messages import wartune_pb2 as pb
 from .. import arena_grupo, buffs, castle, daily, farm, guild, rewards, rules, social, space, timebox, torres
 from .. import battlefield as bf
 from .. import events as ev
+from .. import bag
 from ..bag import expire as expire_items
 from ..builders import login as b
 from ..builders import player as pb_player
@@ -61,13 +62,24 @@ S_CASTLE_PAWNS = 100
 S_PROSPERITY, S_RECOVER, S_TOWER_LIST, S_QUESTIONNAIRE = 4438, 4912, 4373, 4428
 S_NOTICES, S_DAY_ACTION, S_SWITCH = 4251, 4393, 4422
 S_CUSTOMER, S_HONOR_DAY, S_KING_TOWER, S_TOKENS = 4392, 4471, 4900, 4725
-TOKEN_TYPES = (1, 2, 3, 4, 5, 12, 9, 22)  # (visto) 215937 #110, nessa ordem (PlayerCurrencyManager: cristal de pet...)
+TOKEN_TYPES = (1, 2, 3, 4, 5, 12, 9, 22, 14)  # (visto) 215937 #110, nessa ordem (PlayerCurrencyManager: cristal de pet...)
+
+
+# PlayerCurrencyManager masterType -> inventory template used by GoodsItem6.
+PET_CURRENCY_ITEMS = {1: 2100038, 2: 3101011, 3: 3101021, 4: 3101031, 5: 3101041}
+
+
+def pet_currency_amounts(snap: PlayerSnapshot) -> tuple[int, ...]:
+    return tuple(bag.count_of(snap, tid) for tid in PET_CURRENCY_ITEMS.values())
 
 
 def tokens_msg(snap: PlayerSnapshot) -> pb.PlayerTokenInfoMsg:
-    """4725 (``PlayerCurrencyManager``): só o Venus Crystal (12) tem saldo aqui; os outros vão zerados (visto)."""
-    st = ev.peek(snap, rewards.ETERNAL_KEY)
-    amount = {12: st.value if st is not None else 0}
+    """4725: pet currencies mirror the bag; Venus Crystal and Beast Souls use persistent balances."""
+    amount = {
+        token: st.value if (st := ev.peek(snap, key)) is not None else 0
+        for token, key in ((12, rewards.ETERNAL_KEY), (14, rewards.BEAST_SOUL_KEY))
+    }
+    amount.update(zip(PET_CURRENCY_ITEMS, pet_currency_amounts(snap), strict=True))
     tokens = [pb.TokenInfoMsg(masterType=t, amount=amount.get(t, 0), expiredDate=b.NEVER) for t in TOKEN_TYPES]
     return pb.PlayerTokenInfoMsg(tokenInfos=tokens)
 
@@ -90,6 +102,15 @@ def army(s: GameSession, snap: PlayerSnapshot) -> tuple[pb.ArmyArmyMsg, int]:
     if mount and rest is not None and rest.value:
         mount = 0
     msg = b.army_msg(snap, castle, hero, stats.fighting_capacity, arm, pawn, mount)
+    mine = s.ctx.guilds.of(snap.character.id)
+    msg.consortiaId = mine[0].id or 0 if mine else 0
+    msg.consortiaName = mine[0].name if mine else ""
+    msg.cloth = rules.cloth_avatar(snap, templates)
+    msg.wing = rules.avatar(snap, templates, rules.WING)
+    msg.hat = rules.avatar(snap, templates, rules.HAT)
+    msg.fashionArm = hero.fashionArm
+    msg.fashionCloth = hero.fashionCloth
+    msg.hide = leader.hide_fashion
     if pet := next((p for p in snap.pets if p.is_fight), None):  # o pet em batalha (só turco: login.json #5)
         msg.petTempId, msg.petQuqlity, msg.petName = pet.template_id, pet.quality, pet.name
     return msg, stats.fighting_capacity
@@ -106,6 +127,17 @@ def player_info(s: GameSession, snap: PlayerSnapshot) -> pb.PlayerMsg:
     copies = snap.character.multi_copies(rules.copies_base(s.ctx.templates), now)  # o oficial não manda 4240 no login
     msg = b.player_msg(snap, fighting, now, rules.quest_bitmap(snap), copies, mine[0] if mine else None)
     events.fill_player(msg, snap, s.ctx.clock.now())
+    from .. import leaderboards
+
+    ranks = leaderboards.personal(s.ctx.online, snap.character.id or 0)
+    msg.gpOrder = ranks.get("gp", 0)
+    msg.order.fightCapacityOrder = ranks.get("power", 0)
+    msg.order.geste_Order = ranks.get("honor", 0)
+    msg.order.charm_Order = ranks.get("charm", 0)
+    msg.order.soulScore_Order = ranks.get("soul", 0)
+    s.last_ranking_order = (msg.gpOrder, msg.order.fightCapacityOrder, msg.order.geste_Order,
+                            msg.order.charm_Order, msg.order.soulScore_Order)
+    msg.firstCharge = s.first_charge
     cfg = s.ctx.world.settings.get("arena_party") or {}
     amethyst = ev.peek(snap, rewards.AMETHYST_KEY)
     msg.mineScore = amethyst.value if amethyst else 0  # playerInfo.mineral (loja de Amethyst)
@@ -165,9 +197,38 @@ async def socket_login(s: GameSession, msg: pb.LoginReqMsg) -> None:
 
     s.army_tick = army_tick(now)  # o login já manda 150/4434: o periódico só na próxima janela
     changed = castle.ensure(snap, s.ctx.templates, now)
+    from .fashion import repair_appraisals  # fashion -> player -> login
+
+    changed.extend(repair_appraisals(snap, s.ctx.templates))
+
+    # The current client cannot spend sylph level points manually.
+    from .pets import auto_allocate_points
+
+    changed.extend(pet for pet in snap.pets if auto_allocate_points(pet, s.ctx.templates))
+    from .. import bag
+
+    # Recover the missing reward for legacy completions once. Retry if the bag is full.
+    starter = rules.quest(snap, 920)
+    if starter is not None and starter.completed and ev.peek(snap, "starter_sylph") is None:
+        seal = 3062001
+        if snap.pets or any(i.template_id == seal for i in snap.items):
+            marker = ev.state(snap, "starter_sylph", now)
+            marker.value = 1
+            changed.append(marker)
+        elif s.ctx.templates.get("ItemTempInfos", seal) and bag.fits(snap, s.ctx.templates, [(seal, 1)], now):
+            changed.extend(bag.add(snap, s.ctx.templates, seal, 1, now))
+            marker = ev.state(snap, "starter_sylph", now)
+            marker.value = 1
+            changed.append(marker)
     # o dia vira antes do PlayerMsg (stamina, energia e attackLeftCount já do dia) e grava junto: senão o 8224
     # recarrega o arena do banco com o dia de ontem
     changed.extend(daily.roll(snap, s.ctx.templates, now, s.ctx.world.settings))
+    if not s.ctx.login.pin_socket(msg.key):
+        s.log.warning("login key expired before socket binding", player=character.id)
+        s.connection.close()
+        return
+    if old is not None and old.login_key and old.login_key != msg.key:
+        s.ctx.login.revoke_socket_key(old.login_key)
     s.snapshot, s.login_key = snap, msg.key
     s.connection.client_id = s.player_id
     s.ctx.online.bind(s.player_id, s)  # antes do primeiro await: o segundo 20001 junto já vê a sessão
@@ -184,6 +245,17 @@ async def socket_login(s: GameSession, msg: pb.LoginReqMsg) -> None:
     if touched := events.touch_login(snap, s.ctx.clock.now()):
         await s.ctx.characters.save(*touched, *events.devotion_quests(s))  # o 112 vem no 8224 (user)
 
+    from ..first_charge import refresh as refresh_first_charge
+
+    await refresh_first_charge(s, push=False)
+    from ..titles import TITLE_LEVEL
+
+    from .. import leaderboards
+
+    await leaderboards.current(s.ctx.characters, s.ctx.guilds, snap.character.server_id, s.ctx.clock,
+                               s.ctx.templates, s.ctx.online, player_id=s.player_id)
+    if snap.character.grades >= TITLE_LEVEL:
+        await events.title_ranks(s)
     s.send(S_LOGIN_OK)
     _send(s, S_PLAYER_INFO, player_info(s, snap))
     _send(s, S_ARMY, army(s, snap)[0])
@@ -312,7 +384,20 @@ async def _login_state(s: GameSession) -> None:
     assert snap.castle is not None
     # abertas e as repetíveis concluídas (com o ``completedDate``: o cliente conta o RepeatInterval por ela; só turco:
     # login.json #89 traz a 241 com a data antiga)
-    active = [q for q in snap.quests if not q.completed or rules.is_repeat(s.ctx.templates, q.template_id)]
+    now = s.ctx.clock.now()
+    active = []
+
+    for q in snap.quests:
+        if not q.completed:
+            active.append(q)
+            continue
+
+        row = s.ctx.templates.get("QuestTemps", q.template_id)
+
+        if row is not None and rules.is_repeat(s.ctx.templates, q.template_id):
+            if not rules._repeat_ok(row, q, now):
+                active.append(q)
+
     s.send(S_QUESTS, pb_player.quest_update(active, rules.quest_bitmap(snap)))
     if snap.items:
         bag = pb.ItemMovedListMsg()
@@ -339,6 +424,9 @@ async def _login_state(s: GameSession) -> None:
     _send(s, S_LOGIN_SYNC_MAPID, pb.SimplePropertyMsg(param1=10000))
     _send(s, S_ARMY, army(s, snap)[0])
     _send(s, S_LOGIN_STATE, pb.LoginStateMsg(playerId=s.player_id, state=0))
+    from .fashion import appearance
+
+    s.send(149, appearance(s, snap))
     # (visto) a cidade do céu logo depois do 6, antes do 4151, só depois do tutorial: oficial_20261023-171155-1
     # #92-#94 (noviceProcess 33000, exército no mapa 1); oficial_encantar #98-#99 (28500, exército na instância do
     # castelo) vai do 6 direto ao 4151, sem 4595 na sessão inteira

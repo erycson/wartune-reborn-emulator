@@ -267,7 +267,20 @@ async def scene_loaded(s: GameSession) -> None:
     from . import events  # events importa login, que importa a campanha
 
     c, snap = s.campaign, s.snapshot
-    if c is None or snap is None or c.ready:
+    if c is None or snap is None or s.battle is not None:
+        return
+    # The battle result view closes asynchronously. Keep the campaign alive
+    # until the client confirms it has returned to the campaign scene.
+    c.fighting = 0
+    pool = s.ctx.bosses.pools.get(c.map_id)
+    if pool is not None and not pool.alive:
+        await settle(s.ctx, pool)
+        if s.campaign is c:
+            _report_and_kick(s, pool)
+        return
+    if c.ready:
+        if pool is not None:
+            s.send(S_PLAYER_STATE, _state_msg(s, pool, s.player_id))
         return
     c.ready = True
     s.send(S_TIME_JUDGE, pb.TimeJudgeMsg(isAdd=True, secondCount=0))
@@ -417,8 +430,7 @@ async def _boss_over(s: GameSession, battle: Battle, won: bool, pool: boss_fight
     snap = s.snapshot
     assert snap is not None
     s.hero_sp = battle.player_sp
-    if s.campaign is not None:
-        s.campaign.fighting = 0
+    # Keep campaign.fighting set until scene_loaded (5035 state 4).
     ch = snap.character
     reward = pool.battle_reward(link.dealt)
     ch.gold += reward
@@ -450,8 +462,6 @@ async def _boss_over(s: GameSession, battle: Battle, won: bool, pool: boss_fight
     _inspire(s.ctx, pool)
     if not pool.alive:
         await settle(s.ctx, pool)  # o último golpe (ou a janela fechou durante a luta)
-        if s.campaign is not None and s.campaign.world_boss:  # o settle só tira quem estava fora de luta
-            _report_and_kick(s, pool)
     elif not won:
         _kill(s, pool)
 
@@ -537,7 +547,7 @@ async def settle(ctx: GameContext, pool: boss_fight.Pool) -> None:
     """Fim da janela (chefe morto ou ``StopTime``), uma vez só: um correio por prêmio do fim, só com o chefe morto
     (Apollo, Warrior e Lucky; ``end_prizes``), a vida da próxima janela (``next_hp``) e o dano de todos, numa
     transação. Com o chefe morto: 4182 encerrado a todos, 128 do chefe e os textos do fim (visto #3218-#3239). Quem
-    está no mapa e fora de luta sai (22) e recebe o 4203; quem está em luta, no fim dela (``_boss_over``)."""
+    está no mapa e fora de luta sai (22) e recebe o 4203; quem está em luta espera a volta ao mapa (``scene_loaded``)."""
     now = ctx.clock.now()
     async with pool.lock:
         if pool.fight.settled:
@@ -589,7 +599,7 @@ async def settle(ctx: GameContext, pool: boss_fight.Pool) -> None:
     for mail, _ in mails:
         mailbox.notify(ctx.online, mail)
     for o in players_on(ctx, cid):
-        if o.battle is None:
+        if o.battle is None and o.campaign is not None and not o.campaign.fighting:
             _report_and_kick(o, pool)
     for o in _online(ctx):  # quem está offline recebe o dublê no próximo login (8271)
         await pay_standins(o)
@@ -645,16 +655,22 @@ def _kill(s: GameSession, pool: boss_fight.Pool) -> None:
     pool.dead[cid] = s.ctx.clock.now() + timedelta(seconds=pool.boss.revive_seconds)
     if (old := pool.timers.pop(cid, None)) is not None:
         old.cancel()
-    pool.timers[cid] = asyncio.get_running_loop().call_later(pool.boss.revive_seconds, revive, s, pool)
+    pool.timers[cid] = asyncio.get_running_loop().call_later(pool.boss.revive_seconds, _revive_online, s.ctx, cid, pool)
     _send_state(s, pool)
 
 
-def revive(s: GameSession, pool: boss_fight.Pool) -> None:
-    pool.dead.pop(s.player_id, None)
-    if (timer := pool.timers.pop(s.player_id, None)) is not None:
+def _revive_online(ctx: GameContext, cid: int, pool: boss_fight.Pool) -> None:
+    pool.dead.pop(cid, None)
+    if (timer := pool.timers.pop(cid, None)) is not None:
         timer.cancel()
-    if s.campaign is not None and s.campaign.world_boss and not s.gone.is_set():
+    s = ctx.online.get(cid)
+    if s is not None and s.campaign is not None and s.campaign.world_boss \
+            and s.campaign.map_id == pool.boss.campaign_id and not s.gone.is_set():
         _send_state(s, pool)
+
+
+def revive(s: GameSession, pool: boss_fight.Pool) -> None:
+    _revive_online(s.ctx, s.player_id, pool)
 
 
 def broadcast_info(ctx: GameContext, pool: boss_fight.Pool) -> None:

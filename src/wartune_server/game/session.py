@@ -36,6 +36,7 @@ from .vehicles import Arena
 if TYPE_CHECKING:
     from .battle import Battle
     from .campaign import CampaignMap
+    from .leaderboards import RankingSnapshot
 
 log = structlog.get_logger(__name__)
 
@@ -78,6 +79,8 @@ class OnlinePlayers:
 
     def __init__(self) -> None:
         self._by_id: dict[int, GameSession] = {}
+        self.leaderboard_lock = asyncio.Lock()
+        self.leaderboard_snapshot: RankingSnapshot | None = None
 
     def __len__(self) -> int:
         return len(self._by_id)
@@ -153,6 +156,7 @@ class GameSession:
         self.army_tick: int | None = None  # janela de 5 min do último 150/4434 (handlers.player._army_refresh)
         self.rate_tick: int | None = None  # janela de 5 min do último 4247 (handlers.events.rate_refresh)
         self.balen_leed_sent = False  # o handler já contou o leed 15 do gasto de diamante deste pedido
+        self.first_charge = False  # Special Pack: lifetime recharges >= 500
         self.fam_paid_at: datetime | None = None  # último tique de EXP da árvore pago a esta sessão
         self.fam_batch: int | None = None  # leva de coletas já mostrada (game/fam.collect_batch)
         self.fam_lords: tuple[datetime, int] | None = None  # (chamada, leva) do Master Treasure Thief já mostrada
@@ -165,6 +169,7 @@ class GameSession:
         self.outer_caches_at = datetime.min.replace(tzinfo=UTC)
         self.pet_offer: dict[int, int] = {}
         self.vehicle_open: bool | None = None  # último 4512 mandado (o 20008 manda de novo se mudou)
+        self.vehicle_return_until: datetime | None = None  # recuperação de uma saída recente do Tank Trials
         self.match_open: bool | None = None  # último estado do PvP (4201); o 20008 manda quando muda
         self.boss_states: dict[int, int] | None = None  # último 4182 mandado (o 20008 manda de novo se mudou)
         self.war_states: tuple[tuple[int, int], ...] | None = None  # último 4248 (campos; o 20008 manda se mudou)
@@ -173,9 +178,11 @@ class GameSession:
         self.pet_defend_nodes: tuple[datetime, bool] | None = None  # (janela, chefe à vista) dos nós 1003
         self.online_since: datetime | None = None  # tempo online ainda não somado (presente online)
         self.box_counting = False  # a caixa por tempo só conta depois do primeiro 5019 (timebox.py)
+        self.pet_currency_sent: tuple[int, ...] | None = None
         self.serven_sent: bytes | None = None  # último 4638 mandado (handlers.events.refresh_serven)
         self.maze_first: dict[str, tuple[int, str]] = {}  # primeiro abate do 4205 por torre (handlers.tower)
         self.maze_order: dict[str, int] = {}  # order do 4205 por torre (Kind.key), calculada ao abrir (handlers.tower)
+        self.last_ranking_order: tuple[int, ...] | None = None
         self.title_ranks: dict[str, int] = {}  # posição nos rankings dos títulos (handlers.events.title_ranks)
         self.fish_pool: Any = None  # cardume da pesca (game.fishing.Pool), criado na primeira abertura
         self.fish_watch = 0  # dono da piscina que este jogador está vendo para ajudar (9507 op 6)
@@ -192,6 +199,17 @@ class GameSession:
         return self.snapshot.character.id
 
     def send(self, code: int, message: Message | None = None, *, extend2: int = 0, cards: bool = True) -> None:
+        # Send the currency mirror before the bag update: Alice's BAG_FULL listener
+        # reads PlayerCurrencyManager, not the item stacks. Do not change login order.
+        if self.snapshot is not None and code in (115, 4725):
+            from .handlers.login import pet_currency_amounts, tokens_msg
+
+            amounts = pet_currency_amounts(self.snapshot)
+            if code == 4725:
+                self.pet_currency_sent = amounts
+            elif self.pet_currency_sent is not None and amounts != self.pet_currency_sent:
+                self.connection.send_message(4725, tokens_msg(self.snapshot))
+                self.pet_currency_sent = amounts
         if code == S_ARMY and cards and self._own_army(message):
             # (só turco: teknoloji_upgrade, envanterden_item_kusanma, login...: 61 de 83) o 150 do próprio exército
             # vem logo depois do 4902 das cartas. ``cards=False`` nos que o turco manda sem: o 150 logo depois do
@@ -258,6 +276,8 @@ class GameSession:
             self.log.exception("falha ao gravar a saída")
 
     async def on_disconnect(self) -> None:
+        if self.login_key is not None and self.ctx.online.get(self.player_id) is self:
+            self.ctx.login.unpin_socket(self.login_key)
         if self.battle is not None:
             self.battle.cancel()
             if self.battle is not None and self.battle.forfeit is not None:
@@ -278,7 +298,7 @@ class GameSession:
                 team.leave_team(self)
                 worldboss.leave_boss(self)
                 altar.leave(self)
-                wedding.leave(self)
+                wedding.leave(self, back=False)
                 warfield.leave_field(self)
                 await hangup.leave_room(self, back=False)
                 await vehicle.leave_vehicle(self)

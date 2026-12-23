@@ -104,12 +104,11 @@ def _current(s: GameSession) -> Wedding | None:
     return _weddings.get(s.campaign.wedding) if s.campaign is not None and s.campaign.wedding else None
 
 
-def room_msg(w: Wedding) -> pb.MarriageProMsg:
-    """4662 (MarryRoomItem): ``property1`` trancada, 2 o tipo (moldura), 3 o número, 4 o início (o relógio de
-    ``mar_time`` do MarryUIMediator), 7 a cerimônia (MarryModel.canRideCar)."""
+def room_msg(w: Wedding, *, present: bool = True) -> pb.MarriageProMsg:
+    """4662: property6=1 adds/updates a room; property6=0 removes it (MarryModel.updateRoomDic)."""
     return b.complete(pb.MarriageProMsg(
         userIdA=w.a, nickNameA=w.nick_a, userIdB=w.b, nickNameB=w.nick_b, property1=bool(w.password),
-        property2=w.spec, property3=w.number, property4=b.fmt_time(w.started), property7=w.spec,
+        property2=w.spec, property3=w.number, property4=b.fmt_time(w.started), property6=int(present), property7=w.spec,
     ))  # fmt: skip
 
 
@@ -140,27 +139,52 @@ def _guests(w: Wedding, sessions: list[GameSession], present: bool) -> pb.Engage
     return out
 
 
-async def create(s: GameSession) -> None:
-    """Op 6: o casal (noivo ou casado) com cerimônia (reservada ou a do casamento) e sem sala abre uma."""
+async def ensure_room(s: GameSession, *, reserved_only: bool = True) -> Wedding | None:
+    """Create one room for a paid reservation, including legacy reservations."""
     snap = s.snapshot
     assert snap is not None
     m = snap.marriage
+    if m is None or m.state not in mr._CEREMONY:
+        return None
     reserved = int(mr.couple(m).get("reserved") or 0)
-    spec = reserved or (m.spec_id if m is not None and m.state == mr.MARRIED else 0)
-    if m is None or m.state not in mr._CEREMONY or not spec or of_couple(s.player_id) is not None:
-        s.log.info("sala de casamento recusada", spec=spec)
-        return
+    spec = reserved or (m.spec_id if not reserved_only and m.state == mr.MARRIED else 0)
+    if not spec:
+        return None
+    existing = of_couple(s.player_id)
+    if existing is not None:
+        return existing
     mate = (await social.characters(s.ctx, [m.mate_id])).get(m.mate_id)
+    if mate is None:
+        return None
+    # The lookup above yields; the partner may have created the room meanwhile.
+    existing = of_couple(s.player_id) or of_couple(m.mate_id)
+    if existing is not None:
+        return existing
     number = max((w.number for w in _weddings.values()), default=0) + 1
-    w = Wedding(s.player_id, m.mate_id, snap.character.nickname or "", mate.nickname or "" if mate else "", spec,
+    w = Wedding(s.player_id, m.mate_id, snap.character.nickname or "", mate.nickname or "", spec,
                 number, s.ctx.clock.now())  # fmt: skip
     _weddings[w.key] = w
+    s.log.info("Wedding room created", room=w.key, spec=spec)
+    return w
+
+
+def notify_room(s: GameSession, w: Wedding) -> None:
     for cid in (w.a, w.b):
         if (o := s.ctx.online.get(cid)) is not None:
             o.send(S_ROOMS, pb.EngageMsg(engageInfos=[room_msg(w)]))
 
 
-def room_list(s: GameSession) -> None:
+async def create(s: GameSession) -> None:
+    """Explicit room creation remains compatible with older clients."""
+    w = await ensure_room(s, reserved_only=False)
+    if w is None:
+        s.log.info("Wedding room creation refused")
+        return
+    notify_room(s, w)
+
+
+async def room_list(s: GameSession) -> None:
+    await ensure_room(s)
     s.send(S_ROOMS, pb.EngageMsg(engageInfos=[room_msg(w) for w in _weddings.values()]))
 
 
@@ -206,8 +230,8 @@ async def enter(s: GameSession, msg: pb.MarriageOpMsg) -> None:
     s.send(S_GUESTS, _guests(w, here(ctx, w), True))
 
 
-def leave(s: GameSession) -> bool:
-    """Sai do salão (5025, expulso, fim do tempo ou desconexão): 22 para todos no salão, o próprio também."""
+def leave(s: GameSession, *, back: bool = True) -> bool:
+    """Leave the wedding and restore Cloud City unless disconnecting."""
     c, snap, w = s.campaign, s.snapshot, _current(s)
     if c is None or not c.wedding or snap is None:
         return False
@@ -219,6 +243,8 @@ def leave(s: GameSession) -> bool:
             o.send(S_GUESTS, _guests(w, [s], False))
     s.campaign = None
     s.send(wb.S_EXIT, msg)
+    if back:
+        space.back(s)
     return True
 
 
@@ -267,6 +293,7 @@ async def _oath(s: GameSession, w: Wedding) -> bool:
         row.couple = json.dumps(data)
     await mr._couple(s, mr.MARRIED, reserved)
     await mr.ensure_tree(s.ctx, snap)
+    mr.push_tree(s.ctx, snap.marriage)
     w.state, w.spec = PARTY, reserved
     spec = _spec(s.ctx, w)
     goods = [(int(t), int(n)) for t, n in (p.split(",") for p in str(spec.get("Rewards") or "").split("|") if p)]
@@ -385,6 +412,7 @@ async def clock(s: GameSession) -> None:
         for o in here(ctx, w):
             leave(o)
         del _weddings[w.key]
+        ctx.online.broadcast(S_ROOMS, pb.EngageMsg(engageInfos=[room_msg(w, present=False)]))
     if over:
         await mr.save_pending(ctx)
 
@@ -399,6 +427,7 @@ def dump() -> list[dict[str, Any]]:
 
 
 def load(rows: list[dict[str, Any]]) -> None:
+    _weddings.clear()
     for r in rows:
         w = Wedding(**(r | {"started": datetime.fromisoformat(r["started"]),
                             "points": {int(k): v for k, v in r.get("points", {}).items()}}))  # fmt: skip

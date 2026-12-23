@@ -41,9 +41,9 @@ log = structlog.get_logger(__name__)
 async def _templates(database: Database, settings: Settings) -> GameTemplates:
     """Do banco quando importados (``templates import``); senão do arquivo, como num banco novo de teste."""
     if await template_store.has_templates(database.engine):
-        return await template_store.load(database.engine)
+        return (await template_store.load(database.engine)).with_historical_titles()
     log.warning("templates fora do banco: lendo o arquivo", arquivo=str(settings.templates_file))
-    return await GameTemplates.load(settings.templates_file)
+    return (await GameTemplates.load(settings.templates_file)).with_historical_titles()
 
 
 @dataclass
@@ -59,33 +59,44 @@ class Services:
     states: server_state.ServerStates
 
 
-async def build_services(settings: Settings, clock: Clock | None = None) -> Services:
+async def build_services(
+    settings: Settings, clock: Clock | None = None, *, template_catalog: GameTemplates | None = None
+) -> Services:
     clock = clock or SystemClock()
     gameday.set_timezone(settings.game_timezone)
     database = Database(settings.database_url, echo=settings.database_echo)
-    await database.migrate()
-    templates, keys = await asyncio.gather(
-        _templates(database, settings),
-        asyncio.to_thread(LoginKeyPair.load_or_create, settings.rsa_key_file),
-    )
-    await _register_server(database, settings, keys, clock)
+    try:
+        await database.migrate()
+        if template_catalog is None:
+            templates, keys = await asyncio.gather(
+                _templates(database, settings),
+                asyncio.to_thread(LoginKeyPair.load_or_create, settings.rsa_key_file),
+            )
+        else:
+            templates = template_catalog
+            keys = await asyncio.to_thread(LoginKeyPair.load_or_create, settings.rsa_key_file)
+        templates = templates.with_restored_compose()
+        await _register_server(database, settings, keys, clock)
 
-    def uow() -> SqlAlchemyUnitOfWork:
-        return SqlAlchemyUnitOfWork(database.sessions)
+        def uow() -> SqlAlchemyUnitOfWork:
+            return SqlAlchemyUnitOfWork(database.sessions)
 
-    sessions = InMemoryLoginSessionStore(clock, settings.socket_session_ttl_seconds)
-    characters = CharacterService(uow, templates, GridCastlePlacement(), clock)
-    return Services(
-        database=database,
-        login=LoginService(uow, keys, sessions, clock, settings.server_id),
-        characters=characters,
-        templates=templates,
-        keys=keys,
-        clock=clock,
-        guilds=await Guilds.load(characters, settings.server_id),
-        world=await world_store.load(database.engine),
-        states=await server_state.ServerStates.load(characters, settings.server_id),
-    )
+        sessions = InMemoryLoginSessionStore(clock, settings.socket_session_ttl_seconds)
+        characters = CharacterService(uow, templates, GridCastlePlacement(), clock)
+        return Services(
+            database=database,
+            login=LoginService(uow, keys, sessions, clock, settings.server_id),
+            characters=characters,
+            templates=templates,
+            keys=keys,
+            clock=clock,
+            guilds=await Guilds.load(characters, settings.server_id),
+            world=await world_store.load(database.engine),
+            states=await server_state.ServerStates.load(characters, settings.server_id),
+        )
+    except BaseException:
+        await database.dispose()
+        raise
 
 
 async def _register_server(database: Database, settings: Settings, keys: LoginKeyPair, clock: Clock) -> None:
@@ -170,8 +181,11 @@ class GameServerApp:
                         s.server_id,
                         self.services.clock,
                         s.ranking_seconds,
+                        self.services.templates,
+                        self.online,
+                        self.services.world.settings.get("arena_party") or {},
                     ),
-                    name="ranking-coliseu",
+                    name="rankings",
                 )
             await stop.wait()
         finally:

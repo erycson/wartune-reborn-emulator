@@ -4,7 +4,9 @@ guia de 7 dias (8749) e atividade diária "leed" (8234/8235/8322/8518). Regras e
 
 from __future__ import annotations
 
+import asyncio
 import calendar
+import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -12,6 +14,7 @@ from ...domain import gameday
 from ...domain.models import BagType, EventState, PlayerSnapshot, Quest, StarBag
 from ...protocol.messages import wartune_pb2 as pb
 from ...templates.repository import Row
+from .. import arena as ar
 from .. import bag, castle, guild, rewards, rules, titles, torres
 from .. import events as ev
 from ..builders import login as b
@@ -20,7 +23,7 @@ from ..router import router
 from ..session import GameSession
 from . import campaign, gemmaze, hero, minigames, offer, shop, stars, systems, tower, vip
 from .login import army
-from .player import _player, alert, granted
+from .player import _army, _player, alert, granted
 
 S_SUM_TEMP, S_SUM_DATA, S_SIGN, S_SERVEN, S_TITLES = 4475, 4476, 4177, 4638, 4484
 S_CHAT, S_LEED_UPDATE, S_LEED_RECEIVE, S_CLICK, S_RATE, S_ITEMS = 83, 4152, 4150, 4412, 4247, 115
@@ -252,12 +255,79 @@ def titles_msg(s: GameSession) -> pb.AppellsMsg:
     snap = s.snapshot
     assert snap is not None
     # itens (22, 39, 203) e montarias (202: "Collect the mount Kitty UFO")
-    owned = {i.template_id for i in snap.items} | set(systems.avatars(rules.systems(snap), s.ctx.clock.now()))
-    extra = titles.counters(snap) | s.title_ranks
+    owned = titles.owned_templates(snap, s.ctx.clock.now())
+    extra = titles.counters(snap) | titles.rank_positions(snap) | s.title_ranks
+    extra[titles.SYLPH_ARENA] = titles.sylph_position(snap, s.ctx.clock.now())
     return titles.appells_msg(snap.character, s.ctx.templates, owned, extra)
 
 
-async def title_ranks(s: GameSession) -> None:
+def push_title_progress(s: GameSession, *, stats_changed: bool = True) -> None:
+    """Refresh title progress and authoritative hero attributes."""
+    if s.snapshot is not None and s.snapshot.character.grades >= titles.TITLE_LEVEL:
+        send_titles(s)
+        if stats_changed:
+            _army(s, cards=False)
+            _player(s)
+
+
+_SYLPH_TITLE_LOCK = asyncio.Lock()
+
+
+async def refresh_sylph_titles(s: GameSession, *, notify: bool = False) -> None:
+    """Persist only the weekly top three, and revoke previous holders.
+
+    Rebuild from actual attack logs, including battles before this patch.
+    Offline holders are updated too. The week marker prevents old bonuses
+    from surviving rollover even before the next refresh.
+    """
+    snap, ctx = s.snapshot, s.ctx
+    if snap is None:
+        return
+    async with _SYLPH_TITLE_LOCK:
+        now, server = ctx.clock.now(), snap.character.server_id
+        week = ar.week(now)
+
+        async def query(uow):  # type: ignore[no-untyped-def]
+            return (
+                await uow.arena.pet_week_logs(server, titles.sylph_week_start(now), now),
+                await uow.events.by_prefix(server, titles.SYLPH_RANK_KEY),
+            )
+
+        logs, old_rows = await ctx.characters.read(query)
+        ranks = titles.sylph_week_ranks(logs, now)
+        old = {row.character_id: row for row in old_rows if row.key == titles.SYLPH_RANK_KEY}
+        changed: list[EventState] = []
+        online: list[GameSession] = []
+        for cid in sorted(set(ranks) | set(old)):
+            rank = ranks.get(cid, 0)
+            st = old.get(cid)
+            session = ctx.online.get(cid)
+            if session is not None and session.snapshot is not None:
+                cached = ev.peek(session.snapshot, titles.SYLPH_RANK_KEY)
+                if cached is not None:
+                    st = cached
+                elif st is not None:
+                    session.snapshot.events.append(st)
+                elif rank:
+                    st = ev.state(session.snapshot, titles.SYLPH_RANK_KEY, now)
+            if st is None:
+                st = EventState(cid, titles.SYLPH_RANK_KEY, now)
+            if st.value == rank and st.text == week:
+                continue
+            if not rank and not st.value:
+                continue
+            st.value, st.text, st.updated_at = rank, week, now
+            changed.append(st)
+            if session is not None:
+                online.append(session)
+        if changed:
+            await ctx.characters.save(*changed)
+        if notify:
+            for session in online:
+                push_title_progress(session)
+
+
+async def title_ranks(s: GameSession, *, force: bool = False) -> None:
     """Posições do jogador nos rankings dos títulos (login e lista do 8597): poder geral e da classe (o ``fight.xml``),
     coliseu, arena em grupo (``crossscore``), pesca e labirinto de gemas da semana (``game/rankings.py``)."""
     from .. import arena_grupo as ag
@@ -267,44 +337,47 @@ async def title_ranks(s: GameSession) -> None:
     snap = s.snapshot
     assert snap is not None
     server, me, now = snap.character.server_id, s.player_id, s.ctx.clock.now()
-    mine = []
-    for kind, value in titles.scores(snap, s.ctx.templates).items():
-        st = ev.state(snap, titles.RANK_KEYS[kind], now)
-        if st.value != value or st.id is None:
-            st.value, st.updated_at = value, now
-            mine.append(st)
-    if mine:
-        await s.ctx.characters.save(*mine)
+    from .. import leaderboards
+
+    board = await leaderboards.current(s.ctx.characters, s.ctx.guilds, server, s.ctx.clock,
+                                       s.ctx.templates, s.ctx.online, player_id=me, force=force)
+    own = board.player(me)
+    strong = leaderboards.ordered(board.entries, "power", board.gains)
+    job = rules.job_type(snap.character.job)
+    same = [e.character.id for e in strong if rules.job_type(e.character.job) == job]
 
     async def query(uow):  # type: ignore[no-untyped-def]
-        strong = await uow.characters.strongest(server, rankings.FIGHT_TOP)
         return (
-            strong,
             await uow.events.by_prefix(server, ag.KEY),
             await uow.events.by_prefix(server, fs.KEY),
-            (await uow.events.by_prefix(server, rankings.GEM_KEY)),
-            await uow.events.by_prefix(server, "rank:"),
+            await uow.events.by_prefix(server, rankings.GEM_KEY),
         )
 
-    strong, cross, fish, gems, ranks = await s.ctx.characters.read(query)
-    job = rules.job_type(snap.character.job)
-    same = [c.id for c in strong if rules.job_type(c.job) == job]
+    cross, fish, gems = await s.ctx.characters.read(query)
     gem_ids = [c for c, g in rankings.gem_weeks(gems, now) if g.week > 0]
-    cross_ids = [c for c, _ in ag.ranked(cross, now, {})]
+    cross_ids = [c for c, _ in ag.ranked(cross, now, s.ctx.world.settings.get("arena_party") or {})]
     pos = {
-        titles.POWER: _pos([c.id for c in strong], me),
+        titles.POWER: own.get("power", 0),
         titles.ARENA_RANK: await s.ctx.characters.arena_rank(me),
         titles.CROSS: _pos(cross_ids, me),
         titles.FISH: fs.position(fish, me, now),
         titles.GEMS: _pos(gem_ids, me),
     }
     pos |= dict.fromkeys((titles.POWER_ARCHER, titles.POWER_KNIGHT, titles.POWER_MAGE), _pos(same, me))
-    for kind, key in titles.RANK_KEYS.items():  # 0 pontos não entra no ranking; empate pelo id (o mais antigo)
-        rows = sorted(
-            (st for st in ranks if st.key == key and st.value > 0), key=lambda st: (-st.value, st.character_id)
-        )
-        pos[kind] = _pos([st.character_id for st in rows], me)
+    pos.update({
+        titles.HONOR_RANK: own.get("honor", 0),
+        titles.CHARM_RANK: own.get("charm", 0),
+        titles.MOUNT_RANK: own.get("soul", 0),
+        titles.SYLPH_RANK: own.get("pet", 0),
+    })
     s.title_ranks = pos
+    if snap.character.grades >= titles.TITLE_LEVEL:
+        await refresh_sylph_titles(s)
+    if snap.character.grades >= titles.TITLE_LEVEL:
+        st = ev.state(snap, titles.RANK_CACHE, now)
+        if st.id is None or titles.rank_positions(snap) != pos:
+            st.text, st.updated_at = json.dumps(pos), now
+            await s.ctx.characters.save(st)
 
 
 def _pos(ids: Sequence[int | None], me: int) -> int:
@@ -833,7 +906,8 @@ def _task_done(s: GameSession, task_id: int) -> bool:
     if kind == 19:  # GET_PET
         return bool(snap.pets)
     if kind == 20:  # MOUNT_LEVEL: o nível da tela de montaria (MountInfo.grade = Beast Soul Lvl)
-        return bool(systems.avatars(sy)) and systems.soul_grade(t, sy) >= p1
+        # Stable progress is cumulative training EXP, independent of the avatar inventory.
+        return systems.soul_grade(t, sy) >= p1
     if kind == 21:  # HONOUR_SOLDIER: título Private, a honra (thane.honer = geste) no Para dele
         return c.geste >= num(tpl("AppellInfos", PRIVATE_TITLE), "Para") > 0
     if kind == 22:

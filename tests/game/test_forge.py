@@ -118,7 +118,8 @@ async def test_compose_and_transform(tmp_path: Path) -> None:
             g,
             Item(g.user_id, 2129001, pos=0, count=6),
             Item(g.user_id, 2128101, pos=1),
-            Item(g.user_id, ATTACK_1, pos=2, count=3),
+            Item(g.user_id, ATTACK_1, pos=2, count=1),
+            Item(g.user_id, ATTACK_1, bag_type=0, pos=0, count=2),
         )
 
         g.client.send(5153, pb.StoreReqMsg(composeId=1, composeNum=1))
@@ -290,3 +291,25 @@ async def test_furo_alma_e_refino_do_equipamento_de_mascote(tmp_path: Path) -> N
         got = await g.until(4258)
         assert len(pb.SmithFreshRspMsg.FromString(got[-1].body).randomSkill) == 3
         assert (water in me(g).items, c.point) == (False, 0)
+
+
+@pytest.mark.parametrize("quantity", [1, 3])
+async def test_fashion_core_compose_at_level_30(tmp_path: Path, quantity: int) -> None:
+    async with logged_in(tmp_path, novice=19000) as g:
+        c = me(g).character
+        c.gold, c.grades = 100_000 * quantity, 29
+        shards = Item(g.user_id, 2120043, pos=0, count=10 * quantity)
+        await put(g, shards)
+        request = pb.StoreReqMsg(composeId=219, composeNum=quantity, payType=1)
+        g.client.send(5153, request)
+        assert await g.idle() == []
+        assert shards.count == 10 * quantity and c.gold == 100_000 * quantity
+
+        c.grades = 30
+        g.client.send(5153, request)
+        await g.until(83)
+        assert c.gold == 0 and shards not in me(g).items
+        saved = await g.server.services.characters.snapshot(g.user_id)
+        assert saved.character.gold == 0
+        assert sum(i.count for i in saved.items if i.template_id == 208020) == quantity
+        assert not any(i.template_id == 2120043 for i in saved.items)

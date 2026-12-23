@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import os
 import re
 import struct
 import sys
@@ -39,11 +40,16 @@ from typing import Any
 
 from wartune_server.templates.repository import GameTemplates
 
+if __package__:
+    from .campaign_visuals import sprite_for
+else:
+    from campaign_visuals import sprite_for
+
 VERSIONS = Path("src/wartune_server/persistence/migrations/versions")
 CAPTURED = VERSIONS / "0098_masmorras_solo.json"
 OUT = VERSIONS / "0099_masmorras_geradas.json"
 TEMPLATES = Path("data/templates/tempinfos.xml")
-MIRROR = Path("D:/xampp/htdocs/wartune/mirror/res134-bmclas-sq.7road.net/maps")
+MIRROR = Path(os.environ.get("WARTUNE_MAPS_DIR", "D:/xampp/htdocs/wartune/mirror/res134-bmclas-sq.7road.net/maps"))
 SINGLE = ("1104", ["1091"])  # planta de etapa de um mapa
 MULTI = ("1201", ["1291", "1292"])  # planta de etapa de vários mapas: meio (portal) e fim (chefe)
 LUCK_STONES = range(2040101, 2040110)
@@ -86,7 +92,7 @@ SPIRE_GP = 300_000
 KING_TYPE, SPIRE_TYPE = 290, 25
 
 
-def _amf3(data: bytes) -> list[Any]:
+def _amf3(data: bytes, *, reset_refs: bool = False) -> list[Any]:
     """Leitor AMF3 mínimo (o que os .titles usam: objetos, arrays, strings, números)."""
     pos, strs, objs, traits = 0, [], [], []
 
@@ -157,6 +163,11 @@ def _amf3(data: bytes) -> list[Any]:
 
     out = []
     while pos < len(data):
+        if reset_refs:
+            # Flash ByteArray.readObject starts a new AMF reference context.
+            strs.clear()
+            objs.clear()
+            traits.clear()
         out.append(val())
     return out
 
@@ -165,11 +176,79 @@ def walkable(map_id: int) -> list[tuple[int, int]]:
     raw = (MIRROR / str(map_id) / f"{map_id}.titles").read_bytes()
     with contextlib.suppress(zlib.error):
         raw = zlib.decompress(raw)
-    return [tuple(int(v) for v in k.split("_")) for k in _amf3(raw)[0]]  # type: ignore[misc]
+    return [tuple(int(v) for v in k.split("_")) for k, value in _amf3(raw)[0].items()
+            if value and isinstance(k, str) and re.fullmatch(r"\d+_\d+", k)]  # type: ignore[misc]
 
 
 def _near(tiles: list[tuple[int, int]], x: int, y: int) -> tuple[int, int]:
-    return min(tiles, key=lambda t: (t[0] - x) ** 2 + (t[1] - y) ** 2)
+    return min(tiles, key=lambda t: ((t[0] - x) ** 2 + (t[1] - y) ** 2, t))
+
+
+def reachable(tiles, start):
+    """Match the campaign client AStarPathFinder: eight neighbors, 100 x 100 bounds."""
+    remaining = {(x, y) for x, y in tiles if 0 <= x < 100 and 0 <= y < 100}
+    if start not in remaining:
+        raise ValueError(f"Invalid campaign start: {start}")
+    remaining.remove(start)
+    seen, pending = {start}, [start]
+    while pending:
+        x, y = pending.pop()
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                point = x + dx, y + dy
+                if point in remaining:
+                    remaining.remove(point)
+                    seen.add(point)
+                    pending.append(point)
+    return seen
+
+
+def repair_positions(entry, tiles):
+    """Keep valid positions; move unreachable or overlapping nodes without changing encounter IDs."""
+    tiles = [(x, y) for x, y in tiles if 0 <= x < 100 and 0 <= y < 100]
+    nodes = entry.get("nodes", [])
+    required = 1 + sum(n["masterType"] != 40 for n in nodes)
+    remaining = set(tiles)
+    candidates = []
+    sizes = []
+    while remaining:
+        component = reachable(remaining, min(remaining))
+        remaining -= component
+        sizes.append(len(component))
+        if len(component) >= required:
+            start = _near(component, *entry["start"])
+            candidates.append((start, component))
+    if not candidates:
+        raise ValueError(f"Need {required} reachable tiles; component sizes: {sorted(sizes, reverse=True)[:10]}")
+    ox, oy = entry["start"]
+    start, component = min(candidates, key=lambda c: (
+        (c[0][0] - ox) ** 2 + (c[0][1] - oy) ** 2, c[0]))
+    entry["start"] = list(start)
+    occupied = {start}
+    # Reserve valid positions before moving invalid nodes, including hidden encounters.
+    move = []
+    for node in nodes:
+        pos = node["posX"], node["posY"]
+        if node["masterType"] == 40:
+            x, y = start
+        elif pos in component and pos not in occupied:
+            x, y = pos
+        else:
+            move.append(node)
+            continue
+        occupied.add((x, y))
+        if (x, y) != pos:
+            node.update(posX=x, posY=y, curX=x, curY=y, fixX=x * TILE + 9, fixY=y * TILE + 9)
+    for node in move:
+        x, y = _near(component - occupied, node["posX"], node["posY"])
+        occupied.add((x, y))
+        node.update(posX=x, posY=y, curX=x, curY=y, fixX=x * TILE + 9, fixY=y * TILE + 9)
+    for node in nodes:
+        if node.get("resetX") or node.get("resetY"):
+            reset = node.get("resetX", 0), node.get("resetY", 0)
+            if reset not in component:
+                node["resetX"], node["resetY"] = _near(component, *reset)
+    return component
 
 
 class Gen:
@@ -234,8 +313,6 @@ def stage(g: Gen, plan: dict[str, Any], plan_maps: list[str], maps: list[int], c
         tiles = walkable(g.file.get(new, new))
         entry = copy.deepcopy({k: v for k, v in plan["maps"][src].items() if k != "plot"})
         entry = _retarget(entry, old, new)
-        if "start" in entry:
-            entry["start"] = list(_near(tiles, *entry["start"]))
         swap_p: dict[int, dict[str, Any]] = {}
         swap_h: dict[int, dict[str, Any]] = {}
         for key, battle in plan["battles"].items():
@@ -262,27 +339,50 @@ def stage(g: Gen, plan: dict[str, Any], plan_maps: list[str], maps: list[int], c
                              res=r["ResPath"], maxHp=live, initHp=live, hp=live)  # fmt: skip
                     h["skillId"] = [int(r["DefaultSkill"])] * len(h.get("skillId") or [1])
             out["battles"][str(_retarget(int(key), old, new))] = b
-        renamed = {g.pawns[o]["PawnName"]: p["PawnName"] for o, p in swap_p.items()}
         for n in entry.get("nodes", []):
-            x, y = _near(tiles, n["posX"], n["posY"])
-            n.update(posX=x, posY=y, curX=x, curY=y, fixX=x * TILE + 9, fixY=y * TILE + 9)
-            if n.get("resetX"):
-                n["resetX"], n["resetY"] = _near(tiles, n["resetX"], n["resetY"])
             if n.get("level"):
                 n["level"] = max(1, n["level"] + delta)
             n["fightCapaity"] = round(n.get("fightCapaity", 0) * ratio)
-            if n["sonType"] in swap_p:
-                p = swap_p[n["sonType"]]
-                n["sonType"], n["nodeName"] = int(p["TemplateId"]), p["PawnName"]
-            elif g.family and (new_name := renamed.get(n["nodeName"])):
-                n["nodeName"] = new_name  # em grupo o sonType do nó não é o pawn (2126 "Scimitar Assassin" = 4024)
-            if n.get("heroTempId", -1) in swap_h:
-                r = swap_h[n["heroTempId"]]
+            # sonType is a map sprite, not a combat template ID. Derive the
+            # displayed pawn from the original named encounter, then use its
+            # replacement template. Don't rename unrelated story NPCs.
+            if n["masterType"] not in (41, 42):
+                continue
+            old_hero = n.get("heroTempId", -1)
+            if old_hero in swap_h:
+                r = swap_h[old_hero]
                 prefix = "[Elite] " if n["nodeName"].startswith("[Elite] ") else ""
                 n["heroTempId"], n["nodeName"] = int(r["TemplateId"]), prefix + r["TemplateName"]
+                sprite = sprite_for("hero", n["heroTempId"])
+                if sprite is not None:
+                    n["sonType"] = sprite
+                continue
+            if old_hero > 0 or n.get("resource") != 1 or not n.get("nodeName"):
+                continue
+            camp = n["campDataId"]
+            source = plan["battles"].get(str(_retarget(camp, new, old)), {})
+            candidates = {s["tempId"] for s in source.get("soldiers", [])
+                          if s["side"] == 2 and s["tempId"] in swap_p
+                          and g.pawns[s["tempId"]]["PawnName"] == n["nodeName"]}
+            if len(candidates) != 1:
+                continue
+            p = swap_p[next(iter(candidates))]
+            n["nodeName"] = p["PawnName"]
+            sprite = sprite_for("pawn", int(p["TemplateId"]))
+            if sprite is not None:
+                n["sonType"] = sprite
+        repair_positions(entry, tiles)
         if "army" in entry:
+            # Unrelated noncombat NPCs retain their original identity; keep
+            # their original preload template as well as any battle replacement.
+            npc_heroes = {n["heroTempId"] for n in entry.get("nodes", [])
+                          if n["masterType"] not in (41, 42) and n.get("heroTempId", -1) > 0}
+            battle_heroes = {h["tempId"] for b in out["battles"].values()
+                             if b["map"] == new for h in b["heroes"] if h["side"] == 2}
+            hero_ids = {int(swap_h[h]["TemplateId"]) if h in swap_h and h not in npc_heroes else h
+                        for h in entry["army"]["hero"]}
             entry["army"] = {
-                "hero": [int(swap_h[h]["TemplateId"]) if h in swap_h else h for h in entry["army"]["hero"]],
+                "hero": sorted(hero_ids | npc_heroes | battle_heroes),
                 "soldier": [int(swap_p[p]["TemplateId"]) if p in swap_p else p for p in entry["army"]["soldier"]],
             }
         out["maps"][str(new)] = entry
@@ -348,7 +448,7 @@ def king_levels(content: dict[str, Any]) -> None:
     content["battles"].pop(str(boss["campDataId"]))
     model = next(n for n in entry["nodes"] if n["masterType"] == 42)
     group = [int(x) for x in model["param3"].split("|")]
-    tiles = walkable(8201)
+    tiles = list(reachable(walkable(8201), tuple(entry["start"])))
     new = [mid * 100 + 9, mid * 100 + 10]
     ids = max(n["nodeId"] for n in entry["nodes"])
     for i, camp in enumerate(new):
@@ -357,6 +457,7 @@ def king_levels(content: dict[str, Any]) -> None:
         node.update(fixX=x * TILE + 9, fixY=y * TILE + 9)
         entry["nodes"].append(node)
         content["battles"][str(camp)] = copy.deepcopy(content["battles"][str(model["campDataId"])])
+    repair_positions(entry, tiles)
     for n in entry["nodes"]:
         if n["masterType"] == 42:
             n["param3"] = "|".join(str(c) for c in [*group, *new])

@@ -120,7 +120,69 @@ async def load(engine: AsyncEngine) -> GameTemplates:
     return GameTemplates(categories, nested)
 
 
-async def export_xml(engine: AsyncEngine) -> bytes:
+def _restore_quest_labels(root: ElementTree.Element) -> None:
+    """Correct English objective text without changing quest requirements."""
+    labels = {
+        ("2100019", "1202"): "Collect Umbral Soul",
+        ("2100020", "1203"): "Collect Perene Heart",
+        ("2100021", "1204"): "Collect Tranquil Tear",
+    }
+    for node in root.findall("./QuestCondictionInfos/QuestConditionInfo"):
+        if (
+            node.get("TemplateId") == "680"
+            and node.get("CondictionType") == "28"
+            and node.get("CondictionTitle") == "Collect Undead Hearts"
+        ):
+            label = labels.get((node.get("Para1", ""), node.get("Para3", "")))
+            if label is not None:
+                node.set("CondictionTitle", label)
+
+
+def _restore_unupgraded_marriage_ring(root: ElementTree.Element) -> None:
+    """Supply Flash's missing grade-zero display data, with no stats or skills.
+
+    The official upgrade catalog starts at grade 1, but MarryTip and
+    MarryRingUpgradeFrame both look up grade 0 for newly married characters.
+    This overlay is client-only; it does not change the server's ring rules.
+    """
+    upgrades = root.find("UpGradeTempInfos")
+    properties = root.find("SkillPropertyTempInfos")
+    if upgrades is None or properties is None:
+        return
+    ring_rows = [row for row in upgrades if row.get("Types") == "36"]
+    if any(row.get("Grades") == "0" for row in ring_rows):
+        return
+    first = next((row for row in ring_rows if row.get("Grades") == "1"), None)
+    if first is None:
+        return
+    first_property = next((row for row in properties
+                           if row.get("TemplateId") == first.get("ActiveObject")), None)
+    if first_property is None:
+        return
+    if any(row.get("Id") == "36000" for row in upgrades):
+        raise ValueError("Marriage ring grade-zero display ID 36000 is already occupied")
+    if any(row.get("TemplateId") == "8800" for row in properties):
+        raise ValueError("Marriage ring grade-zero property ID 8800 is already occupied")
+
+    # A negative happiness threshold sorts strictly before the original
+    # grade-one threshold (0), preserving the existing happiness-buff lookup.
+    ElementTree.SubElement(upgrades, first.tag, {
+        **first.attrib, "Id": "36000", "Grades": "0", "TemplateId": "-1",
+        "TemplateName": "", "Data": "0", "ActiveObject": "8800",
+    })
+    # Keep the original property schema, but grant absolutely no attributes.
+    attrs = {key: "0" for key in first_property.attrib}
+    attrs["TemplateId"] = "8800"
+    if "AddType" in first_property.attrib:
+        attrs["AddType"] = first_property.attrib["AddType"]
+    ElementTree.SubElement(properties, first_property.tag, attrs)
+
+
+async def export_xml(
+    engine: AsyncEngine, *, historical_titles: bool = False, quest_labels: bool = False,
+    balanced_fashion: bool = False, restored_compose: bool = False,
+    unlimited_guild_shop: bool = False, marriage_ring_display: bool = False,
+) -> bytes:
     """O ``tempinfos.xml`` do banco, comprimido em zlib como o oficial (o cliente descomprime)."""
     tree = _children(await _all(engine))
     root = ElementTree.Element("root")
@@ -130,5 +192,27 @@ async def export_xml(engine: AsyncEngine) -> bytes:
             build(ElementTree.SubElement(parent, tag, json.loads(attrs)), child_id)
 
     build(root, None)
+    if historical_titles:
+        from .title_bonuses import restore_xml
+
+        restore_xml(root)
+    if quest_labels:
+        _restore_quest_labels(root)
+    if balanced_fashion:
+        from .fashion_balance import restore_xml as restore_fashion_xml
+
+        restore_fashion_xml(root)
+    if restored_compose:
+        from .compose_balance import restored_level
+
+        for node in root.findall("./ComposeTempInfos/ComposeTempInfo"):
+            if restored_level(node.attrib):
+                node.set("NeedMinLevel", "30")
+    if unlimited_guild_shop:
+        for node in root.findall("./ShopTempInfos/*"):
+            if node.get("ShopType") == "2":
+                node.set("VIP0Count", "-1")
+    if marriage_ring_display:
+        _restore_unupgraded_marriage_ring(root)
     ElementTree.indent(root, space="  ")
     return zlib.compress(ElementTree.tostring(root, encoding="utf-8", xml_declaration=True), 9)

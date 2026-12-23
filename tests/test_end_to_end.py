@@ -54,7 +54,7 @@ class FakeFlashClient:
 
 
 async def test_new_account_reaches_login_state(tmp_path: Path) -> None:
-    from tests.conftest import Portal
+    from tests.conftest import Portal, prepare_game_database, prepared_game_templates
 
     settings = Settings(
         database_url=f"sqlite+aiosqlite:///{tmp_path / 'e2e.db'}",
@@ -64,7 +64,10 @@ async def test_new_account_reaches_login_state(tmp_path: Path) -> None:
         events_file=EVENTS,
         _env_file=None,  # type: ignore[call-arg]
     )
-    services = await build_services(settings)
+    await prepare_game_database(tmp_path / "e2e.db", settings.templates_file)
+    services = await build_services(
+        settings, template_catalog=await prepared_game_templates(tmp_path / "e2e.db")
+    )
     portal = Portal(lambda: SqlAlchemyUnitOfWork(services.database.sessions))
     server = GameServerApp(settings, services)
     tcp = await start_tcp(server.acceptor, "127.0.0.1", 0)
@@ -152,7 +155,7 @@ async def test_new_account_reaches_login_state(tmp_path: Path) -> None:
             4434, 4410, 4360, 4616, 4198, 4152, 4475, 4476, 4484, 4461, 4612, 4901, 4497, 295, 363, 364, 190, 4590, 514, 414, 4696, 4598, 150, 6,
         ]  # fmt: skip
         assert pb.LoginStateMsg.FromString(got[-1].body).playerId == user_id
-        assert [p.code for p in await client.until(4151)] == [4151]  # tutorial_en #94: libera o mapa de campanhas
+        assert [p.code for p in await client.until(4151)] == [149, 4151]  # tutorial_en #94: libera o mapa de campanhas
         assert [p.code for p in await client.until(4725)] == [4392, 4471, 4900, 4725]  # 215937 #104-#110
         assert len(server.online) == 1
 
@@ -169,4 +172,8 @@ async def test_new_account_reaches_login_state(tmp_path: Path) -> None:
         await http.close()
         tcp.close()
         server.acceptor.close_all()
-        await services.database.dispose()
+        try:
+            await asyncio.wait_for(server.acceptor.wait_closed(), timeout=10)
+            await tcp.wait_closed()
+        finally:
+            await services.database.dispose()

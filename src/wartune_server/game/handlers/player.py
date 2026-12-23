@@ -21,6 +21,7 @@ from ..router import router
 from ..session import GameSession
 from .login import army, player_info
 from .space import talk
+from ...domain import gameday
 
 S_PLAYER, S_FULL_ARMY, S_QUESTS, S_ITEMS, S_QUEST_DONE = 3, 150, 112, 115, 52
 S_EFFECT, S_POLITICS, S_BUILDINGS = 110, 152, 4130
@@ -113,6 +114,13 @@ async def push_level(s: GameSession, before: int) -> None:
         if target is not None and target.army_count < lead:
             s.send(S_SHORT)
         s.send(S_CASTLE_PAWNS, pawns)
+    from ..titles import TITLE_LEVEL
+
+    if before < TITLE_LEVEL <= snap.character.grades:
+        from . import events
+
+        await events.title_ranks(s)
+        events.send_titles(s)
     _army(s, cards=False)  # os 4902 já foram antes do 100
     fund_opened(s, before)
 
@@ -214,7 +222,7 @@ def army_tick(now: datetime) -> int:
     return int((now.timestamp() - ARMY_PHASE) // ARMY_REFRESH)
 
 
-def _army_refresh(s: GameSession, now: datetime) -> None:
+async def _army_refresh(s: GameSession, now: datetime) -> None:
     """150 (com o 4902 quando há cartas) e 4434 uma vez por janela de 5 min do servidor, para todos: (visto) nas
     seis capturas inglesas, de 300 em 300 s, todos com ``time % 300`` ≈ 180,7 (oficial_encantar #230, #487, #744;
     171155 #292, #774), quase sempre logo antes do 20008 do cliente e do 4234; também nas turcas (meydan_okuma
@@ -226,6 +234,21 @@ def _army_refresh(s: GameSession, now: datetime) -> None:
         s.army_tick = tick
     elif tick != s.army_tick:
         s.army_tick = tick
+        from ..titles import TITLE_LEVEL
+        from . import events
+
+        if s.snapshot is not None:
+            from .. import leaderboards
+
+            await leaderboards.current(s.ctx.characters, s.ctx.guilds, s.snapshot.character.server_id,
+                                       s.ctx.clock, s.ctx.templates, s.ctx.online, player_id=s.player_id)
+            if s.snapshot.character.grades >= TITLE_LEVEL:
+                await events.title_ranks(s)
+                events.send_titles(s)
+            ranks = leaderboards.personal(s.ctx.online, s.player_id)
+            order = tuple(ranks.get(key, 0) for key in ("gp", "power", "honor", "charm", "soul"))
+            if s.last_ranking_order != order:
+                _player(s)
         _army(s)
         send_king(s)
 
@@ -254,9 +277,12 @@ async def synchronized_time(s: GameSession, _: object) -> None:
     if s.snapshot is not None:
         from .events import rate_refresh  # events importa este módulo
 
-        _army_refresh(s, now)
+        await _army_refresh(s, now)
         rate_refresh(s, now)
-    s.send(S_TIME, pb.SynchronizedTimeMsg(sysCurtime=b.fmt_time(now)))
+    s.send(S_TIME, pb.SynchronizedTimeMsg(sysCurtime=b.fmt_time(gameday.local(now))))
+    from ..first_charge import refresh as refresh_first_charge
+
+    await refresh_first_charge(s)
     roll_monsters(s)
     if s.snapshot is not None and s.snapshot.castle is not None:
         await refresh(s, push=True)
@@ -301,7 +327,10 @@ async def fast_key(s: GameSession, msg: pb.HeroFastKeyMsg) -> None:
     leader = s.snapshot.leader if s.snapshot else None
     if leader is None:
         return
-    leader.fast_key = msg.fastKey
+    if leader.skill_index == 1:
+        leader.fast_key2 = msg.fastKey
+    else:
+        leader.fast_key = msg.fastKey
     await s.ctx.characters.save(leader)
     s.send(S_FAST_KEY, pb.HeroFastKeyMsg(fastKey=msg.fastKey, setResult=True))
 
@@ -391,9 +420,16 @@ async def quest_finish(s: GameSession, msg: pb.QuestFinishedReqMsg) -> None:
         guild.offer += guild_offer
         guild.total_offer += guild_offer
         guilds_changed.append(guild)
+    starter_state = []
+    if q.template_id == 920:
+        from .. import events as ev
+
+        marker = ev.state(snap, "starter_sylph", now)
+        marker.value = 1
+        starter_state.append(marker)
     items = _unique([*taken, *new])  # uma pilha pode ser gasta e completada
     await s.ctx.characters.save(
-        snap.character, snap.leader, *snap.pawns, *items, *refresh, *guilds_changed, *([pet] if pet else []),
+        snap.character, snap.leader, *snap.pawns, *items, *refresh, *guilds_changed, *starter_state, *([pet] if pet else []),
         delete=tuple(gone),
     )  # fmt: skip
 

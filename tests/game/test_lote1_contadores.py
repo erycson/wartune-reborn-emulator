@@ -45,6 +45,7 @@ async def test_1_titulos_leem_contadores_e_rankings(tmp_path: Path) -> None:
     async with logged_in(tmp_path, novice=30001, clock=FakeClock(NOW)) as g:
         s = _s(g)
         snap = _snap(s)
+        snap.character.grades = 30
         rows = list(s.ctx.templates.rows("AppellInfos"))
         wins = min((r for r in rows if r["CondtionType"] == titles.ARENA_WINS), key=lambda r: int(r["Para"]))
         top = next(r for r in rows if r["CondtionType"] == "15" and r["Para"] == "1")  # 1º no poder
@@ -243,6 +244,7 @@ async def test_15_titulos_de_ranking_proprio_chefe_e_lider(tmp_path: Path) -> No
     async with logged_in(tmp_path, novice=30001, clock=FakeClock(NOW)) as g:
         s = _s(g)
         snap = _snap(s)
+        snap.character.grades = 30
         rows = {(r["CondtionType"], r["Para"]): int(r["TemplateId"]) for r in s.ctx.templates.rows("AppellInfos")}
         honor, charm, blow, master = (
             rows[("13", "1")],
@@ -253,8 +255,9 @@ async def test_15_titulos_de_ranking_proprio_chefe_e_lider(tmp_path: Path) -> No
         await hev.title_ranks(s)
         assert {honor, charm, blow, master} & _got(hev.titles_msg(s)) == set()  # 0 pontos não entra no ranking
         snap.character.geste = 10
+        await s.ctx.characters.save(snap.character)
         titles.count(snap, titles.BOSS_BLOW, NOW)
-        await hev.title_ranks(s)
+        await hev.title_ranks(s, force=True)
         guild = SimpleNamespace(chairman_id=g.user_id, server_id=snap.character.server_id)
         ctx = SimpleNamespace(
             guilds=SimpleNamespace(guilds={7: guild}),
@@ -266,7 +269,7 @@ async def test_15_titulos_de_ranking_proprio_chefe_e_lider(tmp_path: Path) -> No
         assert st.value == 1
         got = _got(hev.titles_msg(s))
         assert {honor, blow, master} <= got and charm not in got
-        assert ev.peek(snap, titles.RANK_KEYS[titles.HONOR_RANK]).value == 10  # type: ignore[union-attr]
+        assert s.title_ranks[titles.HONOR_RANK] == 1
 
 
 async def test_16_apprehend_abre_a_luta_com_o_npc(tmp_path: Path) -> None:

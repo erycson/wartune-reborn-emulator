@@ -81,7 +81,8 @@ async def test_agenda_e_recusas_com_o_relogio_da_captura(tmp_path: Path) -> None
         assert (ch.point, ch.gift_token) == (50, 50)
 
 
-async def test_entrar_e_sair_do_chefe_com_dois_jogadores(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exit_code", [5025, 5120])
+async def test_entrar_e_sair_do_chefe_com_dois_jogadores(tmp_path: Path, exit_code: int) -> None:
     async with logged_in(tmp_path, novice=19000, clock=FakeClock(OPEN_5001)) as g:
         g.client.send(8258, pb.WorldBossMsg(param1=5001))  # nível 1 < 20
         assert [p.code for p in await g.idle()] == [ALERT]
@@ -106,8 +107,9 @@ async def test_entrar_e_sair_do_chefe_com_dois_jogadores(tmp_path: Path) -> None
         assert [p.code for p in got] == [4371, 4413]
         [click] = pb.ClickDatasRspMsg.FromString(got[1].body).info  # #1407: o contador do dia do chefe
         assert (click.keys, click.keyData) == ("5001", 1)
-        g.client.send(5035, pb.LoginStateMsg(state=4))  # a volta de cada luta não responde (#1731)
-        assert [p.code for p in await g.idle()] == []
+        g.client.send(5035, pb.LoginStateMsg(state=4))
+        [state] = [pb.PlayerStateListMsg.FromString(p.body) for p in await g.idle() if p.code == 4175]
+        assert state.playerState[0].state == 0
         g.client.send(5038, pb.CampaignReqMsg(paraInt1=5001))
         [army] = [pb.SystemArmyMsg.FromString(p.body) for p in await g.idle() if p.code == 20]
         assert list(army.heroTemplated) == [2002]
@@ -122,8 +124,11 @@ async def test_entrar_e_sair_do_chefe_com_dois_jogadores(tmp_path: Path) -> None
         [joined] = [pb.RoomEnterMsg.FromString(p.body) for p in await g.idle() if p.code == 21]
         assert [p.playerId for p in joined.player] == [b.user_id]
 
-        b.client.send(5025, pb.RoomExitMsg())
-        [mine] = [pb.CampaignExitMsg.FromString(p.body) for p in await b.idle() if p.code == 22]
+        b.client.send(exit_code, pb.RoomExitMsg())
+        packets = await b.idle()
+        [mine] = [pb.CampaignExitMsg.FromString(p.body) for p in packets if p.code == 22]
+        assert 4595 in [p.code for p in packets]
+        assert 4606 not in [p.code for p in packets]
         [theirs] = [pb.CampaignExitMsg.FromString(p.body) for p in await g.idle() if p.code == 22]
         assert mine.playerId == theirs.playerId == b.user_id and mine.result == 1
         bs = g.server.online.get(b.user_id)
@@ -168,10 +173,22 @@ async def test_dois_jogadores_batem_no_mesmo_chefe_e_um_so_da_o_ultimo_golpe(tmp
         assert sum(w.wound for w in wounds) == 150  # type: ignore[attr-defined]
         assert fight_row.settled and fight_row.next_hp == 225  # type: ignore[attr-defined]  # morreu: +50%
 
+        # Neither fighter may be kicked while its result animation is active.
         for game, got in zip((g, b), reports, strict=True):
-            got = [*got, *await game.idle()]  # type: ignore[attr-defined]
-            codes = [p.code for p in got]  # type: ignore[attr-defined]
+            got.extend(await game.idle())
+            assert not any(p.code in (22, 4203) for p in got)
+            session = game.server.online.get(game.user_id)
+            assert session is not None and session.campaign is not None
+
+        for game, got in zip((g, b), reports, strict=True):
+            game.client.send(5035, pb.LoginStateMsg(state=4))
+            got = [*got, *await game.idle()]
+            codes = [p.code for p in got]
             assert codes.count(4203) == 1 and codes[-1] == 4203 and codes[-3:-1] == [22, 4165], codes  # #3241-#3251
+            session = game.server.online.get(game.user_id)
+            assert session is not None and session.campaign is None
+            game.client.send(5035, pb.LoginStateMsg(state=4))
+            assert not any(p.code == 4203 for p in await game.idle())
             texts = [pb.ChatChannelMsg.FromString(p.body).encodeMsg for p in got if p.code == 83]  # type: ignore[attr-defined]
             assert any("struck the final blow to defeat the World Boss Bloodfang" in t and "800,000 Gold!" in t
                        for t in texts)  # fmt: skip
@@ -240,6 +257,8 @@ async def test_morre_no_sexto_golpe_e_revive_pagando(tmp_path: Path) -> None:
         assert 112 in [p.code for p in got] and (join.progress, instant.progress) == (1, 0)  # a luta conta o tipo 40
         assert damage.progress > 0  # o dano da luta conta o tipo 41
 
+        g.client.send(5035, pb.LoginStateMsg(state=4))
+        await g.idle()
         g.client.send(5125, pb.CampaignReqMsg(paraInt1=500102))  # morto: sem luta
         assert [p.code for p in await g.idle()] == [4175]
 
@@ -369,3 +388,23 @@ def test_vida_cai_se_o_chefe_nao_morre() -> None:
 def test_todo_opcode_da_lista_tem_handler() -> None:
     for code in WORLD_BOSS_OPCODES:
         assert router.get(code) is not None, code
+
+
+async def test_world_boss_repeated_automatic_revive(tmp_path: Path) -> None:
+    clock = FakeClock(OPEN_5001)
+    async with logged_in(tmp_path, novice=19000, clock=clock) as g:
+        session = g.server.online.get(g.user_id)
+        assert session is not None and session.snapshot is not None
+        session.snapshot.character.grades = 20
+        g.client.send(8258, pb.WorldBossMsg(param1=5001))
+        await g.idle()
+        pool = session.ctx.bosses.pools[5001]
+        for _ in range(2):
+            wb._kill(session, pool)
+            [dead] = [pb.PlayerStateListMsg.FromString(p.body) for p in await g.idle() if p.code == 4175]
+            assert dead.playerState[0].state == 1
+            clock.advance(pool.boss.revive_seconds)
+            wb._revive_online(session.ctx, g.user_id, pool)
+            [alive] = [pb.PlayerStateListMsg.FromString(p.body) for p in await g.idle() if p.code == 4175]
+            assert alive.playerState[0].state == 0
+            assert g.user_id not in pool.dead and g.user_id not in pool.timers

@@ -146,21 +146,51 @@ async def test_skills_second_set_and_reset(tmp_path: Path) -> None:
         hero = pb.ArmyArmyMsg.FromString((await g.until(150))[-1].body).simpleHeroInfo
         assert (hero.skillIndex, hero.isActiveSecond, hero.skillScript, hero.skillPoint) == (1, True, "30711,30811,", 2)
 
+        # Each build owns its hotbar; packet 150 must restore the selected layout.
+        second_key = "308,307,0,0,0,"
+        first_key = "301,307,308,0,0,"
+        g.client.send(5167, pb.HeroFastKeyMsg(fastKey=second_key))
+        reply = pb.HeroFastKeyMsg.FromString((await g.until(64))[-1].body)
+        assert reply.setResult and reply.fastKey == second_key
+
         g.client.send(8480, pb.HeroSkillChangeMsg(index=0))
-        await g.until(150)
+        hero = pb.ArmyArmyMsg.FromString((await g.until(150))[-1].body).simpleHeroInfo
+        assert hero.fastKey == "307,308,301,"
+        g.client.send(5167, pb.HeroFastKeyMsg(fastKey=first_key))
+        await g.until(64)
+
+        g.client.send(8480, pb.HeroSkillChangeMsg(index=1))
+        hero = pb.ArmyArmyMsg.FromString((await g.until(150))[-1].body).simpleHeroInfo
+        assert hero.fastKey == second_key
+        g.client.send(8480, pb.HeroSkillChangeMsg(index=0))
+        hero = pb.ArmyArmyMsg.FromString((await g.until(150))[-1].body).simpleHeroInfo
+        assert hero.fastKey == first_key
+        assert (snap.leader.fast_key, snap.leader.fast_key2) == (first_key, second_key)
+
         g.client.send(5184, pb.PayTypeMsg(payType=0, type=0))  # abaixo do nível 25: grátis
         got = await g.until(150)
-        assert codes(got) == [61, 150]
-        assert pb.ArmyArmyMsg.FromString(got[1].body).simpleHeroInfo.skillScript == "30711,30811,"
+        got += await g.until(60)
+        got += await g.until(60)
+        assert codes(got) == [61, 150, 60, 60]
+        assert pb.UpdatedSkillMsg.FromString(got[0].body).resetResult
+        hero = pb.ArmyArmyMsg.FromString(got[1].body).simpleHeroInfo
+        assert (hero.skillScript, hero.skillPoint) == ("30711,30811,", 2)
+        restored = [pb.UpdatedSkillMsg.FromString(p.body) for p in got[2:]]
+        for msg, template_id in zip(restored, (30711, 30811), strict=True):
+            tpl = g.server.services.templates.get("SkillTempInfos", template_id)
+            assert tpl is not None
+            assert (msg.templateId, msg.index, msg.type) == (template_id, int(tpl["Index"]), 0)
 
 
-async def test_talent_grade_and_learn(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("job", "seal"), [(1, 100101), (2, 200101), (3, 300101)])
+async def test_talent_grade_and_learn(tmp_path: Path, job: int, seal: int) -> None:
     async with logged_in(tmp_path, novice=19000) as g:
         snap = snap_of(g)
+        snap.character.job = job
         snap.leader.grades = 40  # type: ignore[union-attr]
-        await g.server.services.characters.save(snap.leader)
+        await g.server.services.characters.save(snap.character, snap.leader)
 
-        g.client.send(5185, pb.HeroAddPointReqMsg(skillTempId=100101))  # talento ainda no grau 0
+        g.client.send(5185, pb.HeroAddPointReqMsg(skillTempId=seal, type=1))  # talento ainda no grau 0
         assert await g.idle() == []
         g.client.send(5187, pb.TalentUpGradeMsg())
         got = await g.until(109)
@@ -170,10 +200,15 @@ async def test_talent_grade_and_learn(tmp_path: Path) -> None:
         g.client.send(5187, pb.TalentUpGradeMsg())  # grau 2: 20.000 de ouro
         assert codes(await g.until(4430)) == [4430]
 
-        g.client.send(5185, pb.HeroAddPointReqMsg(skillTempId=100101))
+        other_seal = (job % 3 + 1) * 100000 + 101
+        g.client.send(5185, pb.HeroAddPointReqMsg(skillTempId=other_seal, type=1))
+        g.client.send(5185, pb.HeroAddPointReqMsg(skillTempId=seal, type=0))
+        g.client.send(5185, pb.HeroAddPointReqMsg(skillTempId=seal + 1, type=1))
+        assert await g.idle() == []
+        g.client.send(5185, pb.HeroAddPointReqMsg(skillTempId=seal, type=1))
         got = await g.until(60)
         hero = pb.ArmyArmyMsg.FromString(got[0].body).simpleHeroInfo
-        assert (hero.talentGrade, hero.talentPoint, hero.talentSkill) == (1, 0, "100101")
+        assert (hero.talentGrade, hero.talentPoint, hero.talentSkill) == (1, 0, str(seal))
         assert pb.UpdatedSkillMsg.FromString(got[1].body).type == 1
 
         snap.character.point, snap.character.gift_token = 894, 0
@@ -320,20 +355,22 @@ async def test_mount_list_train_and_change(tmp_path: Path) -> None:
         got = await g.until(4426)
         got += await g.until(4426)
         # (só turco: online_odul #83-#91) 109, 115, 3, 150, 4476 da atividade 18 com o seu 4426 e o 4426 do treino
-        assert codes(got) == [109, 115, 3, 150, 4476, 4426, 4426]
+        assert codes(got) == [150, 109, 115, 3, 150, 4476, 4426, 4426]
         info = pb.MountInfoMsg.FromString(got[-1].body)
         assert (info.power, info.powerGp, info.mountTotalGp) == (70, 1700, 4100)  # só turco: captura de treino #90
-        assert pb.ArmyArmyMsg.FromString(got[3].body).mountTempId == 1103
+        assert pb.ArmyArmyMsg.FromString(got[4].body).mountTempId == 1103
         g.client.send(8529, pb.MountEditMsg(op=1, propertyType=0, payType=1, param1=1))  # acabou a comida
         g.client.send(8529, pb.MountEditMsg(op=2, param1=2000))  # não possui
         assert await g.idle() == []
         g.client.send(8529, pb.MountEditMsg(op=2, param1=1000))
         assert pb.MountInfoMsg.FromString((await g.until(4426))[-1].body).mountTempId == 1000
+        await g.idle()  # drain the army refresh following mount selection
 
         snap.character.point, snap.character.gift_token = 30, 5  # sem chicote: 35 Balens, vinculados aceitos
         g.client.send(8529, pb.MountEditMsg(op=1, propertyType=0, payType=0, param1=1))
         await g.until(4426)
         assert (snap.character.point, snap.character.gift_token) == (0, 0)
+        await g.idle()  # drain the remaining training updates before Rest
 
         g.client.send(8529, pb.MountEditMsg(op=3, param1=0))  # Rest (MountsFrame)
         army = pb.ArmyArmyMsg.FromString((await g.until(150))[-1].body)
@@ -506,9 +543,13 @@ def test_bonus_da_colecao_reproduz_o_login_76() -> None:
     assert fight_add_msg(snap, templates) is None
 
 
-async def test_formation_rows_and_comprehend_blessing(tmp_path: Path) -> None:
-    """AllocateView inglês: fileira 1 ou 3. PawnSpecialAbilityFrame.helpContent: bênção cheia = grau acima, 100%;
-    subir de grau zera a bênção."""
+async def test_formation_rows_and_comprehend_blessing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full blessing guarantees the next roll; only accepting an upgrade resets it."""
+    from wartune_server.game.handlers import army
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(army, "random", SimpleNamespace(randrange=lambda _: 9999, choice=army.random.choice))
     async with logged_in(tmp_path, novice=19000) as g:
         snap = snap_of(g)
         g.client.send(8276, pb.ArmyFightPosEditMsg(userId=g.user_id, heroPos=2, pawnPos=3))
@@ -520,16 +561,72 @@ async def test_formation_rows_and_comprehend_blessing(tmp_path: Path) -> None:
         templates = g.server.services.templates
         grade = lambda tid: int(templates.get("SpecialTempInfos", int(tid))["Grades"])  # noqa: E731
         full = int(next(iter(templates.find("UpGradeTempInfos", Types="16", Grades=1)))["Data"])
-        pawn = Pawn(g.user_id, 10101)  # tropa nível 1 (current_pawn cria igual em memória)
+        pawn = Pawn(g.user_id, 10101, specials="100")
         snap.pawns.append(pawn)
-        pawn.bless, snap.character.strategy = full - 1, 2_000_000
+        pawn.bless, snap.character.strategy = full - 1, 4_000_000
         g.client.send(8455, pb.ComprehendMsg(templateId=pawn.template_id))
         await g.until(116)
-        assert (grade(pawn.comprehend), pawn.bless) == (2, 0)
-        pawn.bless = 5
+        assert (grade(pawn.comprehend), pawn.bless) == (1, full)
+        g.client.send(8455, pb.ComprehendMsg(templateId=pawn.template_id))
+        await g.until(116)
+        assert (pawn.comprehend, pawn.bless) == ("142", full)
+        daru = snap.character.strategy
+        g.client.send(8455, pb.ComprehendMsg(templateId=pawn.template_id))
+        assert await g.idle() == []
+        assert snap.character.strategy == daru
         g.client.send(8456, pb.ComprehendMsg(templateId=pawn.template_id))
         await g.until(150)
-        assert (grade(pawn.specials), pawn.bless, pawn.comprehend) == (2, 0, "")
+        assert (pawn.specials, pawn.bless, pawn.comprehend) == ("142", 0, "")
+
+
+async def test_enlightenment_reroll_preserves_grade_and_uses_current_upgrade_chance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wartune_server.game.handlers import army
+
+    async with logged_in(tmp_path, novice=19000) as g:
+        snap = snap_of(g)
+        templates = g.server.services.templates
+        pawn = Pawn(g.user_id, 10101, specials="133", bless=2)
+        snap.pawns.append(pawn)
+        snap.character.strategy = 5_000_000
+
+        # Roll exactly at the grade-3 boundary: 176 is not a lucky upgrade.
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(army, "random", SimpleNamespace(
+            randrange=lambda _: 176,
+            choice=lambda rows: next(r for r in rows if r["MasterType"] == "2"),
+        ))
+        g.client.send(8455, pb.ComprehendMsg(templateId=pawn.template_id))
+        await g.until(116)
+        assert (pawn.comprehend, pawn.bless) == ("113", 3)
+        g.client.send(8456, pb.ComprehendMsg(templateId=pawn.template_id))
+        await g.until(150)
+        assert (pawn.specials, pawn.bless) == ("113", 3)
+
+        # One basis point below the boundary upgrades the current stat.
+        monkeypatch.setattr(army.random, "randrange", lambda _: 175)
+        g.client.send(8455, pb.ComprehendMsg(templateId=pawn.template_id))
+        await g.until(116)
+        assert (pawn.comprehend, pawn.bless) == ("114", 4)
+        g.client.send(8456, pb.ComprehendMsg(templateId=pawn.template_id))
+        await g.until(150)
+        assert (pawn.specials, pawn.bless) == ("114", 0)
+
+        # Legacy pending downgrades must not erase existing levels.
+        pawn.comprehend = "131"
+        g.client.send(8456, pb.ComprehendMsg(templateId=pawn.template_id))
+        await g.until(150)
+        assert pawn.specials == "134"
+
+        # Grade 10 can still reroll stats, but cannot upgrade.
+        pawn.specials = "140"
+        monkeypatch.setattr(army.random, "randrange", lambda _: 0)
+        saved = templates.get("SpecialTempInfos", 140)
+        assert saved is not None
+        pick = army.special_pick(templates, saved["PawnMasterType"], saved, guaranteed=True)
+        assert pick is not None and pick["TemplateId"] == "120"
 
 
 async def test_pawn_upgrade_closing_the_seven_day_task_sends_4638_before_the_army(tmp_path: Path) -> None:

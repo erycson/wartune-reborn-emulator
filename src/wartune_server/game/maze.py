@@ -33,6 +33,7 @@ from ..domain.models import EventState, PlayerSnapshot
 from ..protocol.messages import wartune_pb2 as pb
 from ..templates.repository import GameTemplates
 from . import events as ev
+from .monster_models import CAMPAIGN_SON_BY_SWF
 
 KEY = "maze"
 SETTING = "maze"
@@ -91,6 +92,7 @@ class Kind:
 CATACOMBS = Kind(KEY, SETTING, CAMPAIGN, FIRST_MAP, MONSTER_BASE, 0)
 NECROPOLIS = Kind("necropolis", "necropolis", SECOND, 8100, 8000, 1, (
     ("floors", 30),  # (templates) MapInfos 8101-8130, GameHeroTemp 8001-8030; (cliente) varredura até 29
+    ("drops", [[2100031, 1, 0.65]]),  # Forgotten Stone; approximate historical rate, quest-gated
     ("gp_from", 100),  # TODO(inventado): a EXP continua a das Catacombs (andar k vale o 100 + k)
     ("open_at", 100),  # (cliente, idioma) "Requires passage through Level 100 of the Forgotten Catacombs."
 ))  # fmt: skip
@@ -328,11 +330,13 @@ def _swf(hero: Any, pawn: Any) -> str:
 
 @lru_cache(maxsize=2)
 def _son_by_swf(templates: GameTemplates) -> dict[str, int]:
-    """Desenho do monstro -> sonType, dos andares vistos."""
-    out: dict[str, int] = {}
+    """Desenho do monstro -> sonType; as capturas da torre têm prioridade."""
+    out = dict(CAMPAIGN_SON_BY_SWF)
     for k, f in _SEEN["floors"].items():
         tid = MONSTER_BASE + int(k)
-        out[_swf(templates.get("GameHeroTemp", tid), templates.get("PawnTempInfos", tid))] = int(f["son"])
+        swf = _swf(templates.get("GameHeroTemp", tid), templates.get("PawnTempInfos", tid))
+        if swf:
+            out[swf] = int(f["son"])
     return out
 
 
@@ -351,8 +355,8 @@ def _floor(templates: GameTemplates, cfg: dict[str, Any], floor: int, top: int, 
     hero = templates.get("GameHeroTemp", tid)
     pawn = templates.get("PawnTempInfos", tid)
     name = (seen or {}).get("name") or (hero or {}).get("TemplateName") or (pawn or {}).get("PawnName", "")
-    # o sonType é o ícone do nó (tabela do cliente, não do catálogo): o do andar visto com o mesmo desenho (29 = o
-    # monster007C dos 26-28); TODO(inventado) desenho nunca visto (30+) usa o do último andar
+    # O sonType aponta para mapmaterial/build/<sonType>.swf, não para o SWF de batalha.
+    # Capturas da torre > mapeamento de outras campanhas/Wilds > fallback para desenho ainda desconhecido.
     son = (seen or {}).get("son") or _son_by_swf(templates).get(_swf(hero, pawn), last["son"])
     monster = _node(camp + MONSTER, NODE_MONSTER, son, 1, lay["monster"][:2], lay["monster"][2:4])
     monster |= {

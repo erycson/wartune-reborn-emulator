@@ -1,5 +1,7 @@
 # wartune-server
 
+[English documentation / installation / feature status](docs/en/README.md)
+
 Servidor de jogo em Python (asyncio) para o cliente Flash do **Legend Online / Wartune** (7Road).
 Ele substitui o relay em Node (`D:\wartune\server-relay`), que só reenviava pacotes capturados.
 Aqui cada pacote é montado a partir do banco de dados e dos templates do jogo.
@@ -36,10 +38,16 @@ A configuração vem de variáveis `WARTUNE_*` ou do arquivo `.env`; veja [docs/
 ## Testes
 
 ```powershell
-uv run pytest            # inclui um cliente falso que vai do login HTTP até o LoginState
+uv run pytest --durations=20  # suíte completa, com relatório dos testes mais lentos
+uv run --with pytest-xdist pytest -n 4 --durations=20  # execução paralela opcional
 uv run ruff check src tests
 uv run mypy src
 ```
+
+Os testes que usam a fixture `database` executam as migrações uma vez por sessão (ou por worker),
+com uma cópia independente do SQLite para cada teste. Para paralelismo, `--with pytest-xdist`
+instala o plugin no ambiente temporário do uv sem alterar o lockfile do projeto.
+Se houver conflitos de portas ou outros recursos compartilhados, execute sem `-n`.
 
 ## Documentação
 

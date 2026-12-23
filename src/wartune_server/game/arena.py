@@ -31,8 +31,8 @@ ATTACK_FREE = 5  # attackLeftCount do dia (PlayerMsg; o AttackAlertFrame mostra 
 ROBOT_BASE = 1_300_000_000  # userId dos robôs (capturas: 13000xxxxx); nunca viram personagem
 PET_ROBOT_BASE = ROBOT_BASE + 1400
 # janela do PvP (4201 ``matchState``, ``playerInfo.isPVPStart``): (visto) oficial_20261023-153200-1 #2231, o 4201
-# true chega sozinho às 12:00:00 do jogo. O fim não está na captura: 1 h é dedução. game_settings.pvp_match
-MATCH: dict[str, Any] = {"hours": [12], "duration": 3600}
+# true chega sozinho às 12:00:00 do jogo. O painel Daily Events mostra 12–14 e 18–20.
+MATCH: dict[str, Any] = {"hours": [12, 18], "duration": 7200}
 REWARDS_FILE = Path("data/colosseum_rewards.json")
 RANK_LOCK = asyncio.Lock()  # troca de posições do coliseu: ler, trocar e gravar sem outra luta no meio
 LOGS = 10  # o cliente mostra ~10 lutas no histórico
@@ -153,12 +153,22 @@ def period(now: datetime) -> tuple[str, int]:
 
 
 def rank_reward(rank: int) -> tuple[int, int]:
-    """(ouro, Daru) da posição; (0, 0) fora do ranking."""
-    for tier in rewards()["rank_rewards"]:
-        first, last = tier["ranks"]
-        if rank > 0 and first <= rank <= last:
-            return int(tier["gold"]), int(tier["strategy"])
-    return 0, 0
+    """Ouro e Daru iguais: ColosseumSelfView.getTakeCount (SWF 13)."""
+    if rank <= 0:
+        return 0, 0
+    if rank == 1:
+        amount = 800_000
+    elif rank == 2:
+        amount = 600_000
+    elif rank <= 4:
+        amount = 600_000 - (rank - 2) * 100_000
+    elif rank <= 11:
+        amount = 400_000 - (rank - 4) * 10_000
+    elif rank <= 51:
+        amount = 330_000 - (rank - 11) * 5_000
+    else:
+        amount = max(1_000, 130_000 - (rank - 51) * 100)
+    return amount, amount
 
 
 def can_claim(arena: Arena, rank: int, now: datetime) -> bool:
@@ -353,7 +363,7 @@ def copy_hero(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> 
         hp=stats.live,
         slotAvata=rules.arm_avatar(snap, templates),
         clothAvate=rules.cloth_avatar(snap, templates),
-        skillId=[int(x) for x in leader.skill_script.split(",") if x],
+        skillId=rules.combat_skills(leader, snap.character.job, templates),
         fightCapacity=stats.fighting_capacity,
         attack=stats.total["MagicAttack"] if magic else stats.total["PhyAttack"],
         stats={k: stats.total[k] for k in STATS},  # defesa, crítico e bloqueio reais (battle._stats)
@@ -436,6 +446,38 @@ def pet_unit(
         "attack": hp // int((FAIRY | dict(cfg or {}))["attack_div"]),
         "defaultSkill": int(row.get("DefaultSkills", 0) or 0),
     }
+
+
+def apply_owned_pet_stats(entry: dict[str, Any], info: pb.PetInfoMsg) -> dict[str, Any]:
+    """Replace the generated NPC approximation with the owned Sylph's actual stats."""
+    from .handlers.pets import combat_stats
+
+    entry.pop("attack", None)  # battle._stats would override both attack types
+    hp = max(1, info.maxHp)
+    entry.update(stats=combat_stats(info), hp=hp, initHp=hp, maxHp=hp, petQuality=info.quality)
+    return entry
+
+
+def owned_pet_unit(
+    snap: PlayerSnapshot,
+    pet: Pet,
+    living: int,
+    side: int,
+    pos: int,
+    user_id: int,
+    templates: GameTemplates,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a tournament unit from the actual pet, including its equipment."""
+    from .handlers.pets import pet_info, pet_items
+
+    owned = next(p for p in snap.pets if p.id == pet.id)
+    info = pet_info(owned, templates, pet_items(snap, owned))
+    entry = pet_unit(
+        pet.template, pet.grade, info.quality, living, side, pos, user_id,
+        pet.id if user_id else 0, templates, pet.skills, cfg,
+    )
+    return apply_owned_pet_stats(entry, info)
 
 
 def pet_robot_info(robot: Robot, templates: GameTemplates) -> pb.PlayerPetMsg:

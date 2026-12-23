@@ -10,6 +10,10 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass, field
 
+from ..domain.models import PlayerSnapshot
+from .agent_movement import Movement
+from .encounters import Encounters
+
 PVE, PVP, VEHICLE = 0, 1, 2  # RoomMsg.roomType: campanha, PvP (sala de 2 a 4, visto 24/10 #11536) e veículo
 MAX_SEATS = 4  # o oficial tem 4 lugares (visto: ek sahne, capacity 4)
 NAME_NEW = "Select a campaign."  # nome de sala sem campanha escolhida (visto: 191924 #3737, #3739)
@@ -30,6 +34,18 @@ class Room:
     rewarded: set[int] = field(default_factory=set)  # prontos com o ``isGet`` (usar a entrada do dia)
     state: int = IN_USE  # RoomMsg/RoomStateRspMsg.roomState (5037)
     type: int = PVE  # RoomMsg.roomType
+    companions: dict[int, dict] = field(default_factory=dict)
+    companion_snapshots: dict[int, PlayerSnapshot] = field(default_factory=dict)
+    companion_moves: dict[int, Movement] = field(default_factory=dict)
+    companion_map: object | None = None
+    encounters: Encounters = field(default_factory=Encounters)
+    companion_retry_at: dict[int, float] = field(default_factory=dict)
+    returned_from_campaign: set[int] = field(default_factory=set)
+    companion_ready_at: float = 0.0
+    companion_finalizing: bool = False
+    companion_objectives: dict[int, tuple[str, int, tuple[int, int]]] = field(default_factory=dict)
+    companion_visited: set[tuple[int, int]] = field(default_factory=set)
+    companion_tiles: frozenset[tuple[int, int]] = field(default_factory=frozenset)
     positions: dict[int, int] = field(default_factory=dict)  # userId -> heroPos da formação da equipe (8277)
 
     def __post_init__(self) -> None:
@@ -48,6 +64,7 @@ class Rooms:
         self._rooms: dict[int, Room] = {}
         self._of: dict[int, int] = {}  # userId -> roomId
         self._ids = itertools.count(1)
+        self._companion_ids = itertools.count(1_400_000_000)
 
     def get(self, room_id: int) -> Room | None:
         return self._rooms.get(room_id)
@@ -74,30 +91,60 @@ class Rooms:
         self._of[player_id] = room.id
         return True
 
+    def add_companion(self, room: Room, hero: dict, snapshot: PlayerSnapshot | None = None) -> int | None:
+        if room.type != PVE or room.state != IN_USE or OPEN not in room.seats:
+            return None
+        pid = next(self._companion_ids)
+        if not self.join(room, pid):
+            return None
+        room.companions[pid] = dict(hero, userId=pid, heroId=pid, side=1, type=1)
+        if snapshot is not None:
+            snapshot.character.id = pid
+            for member in snapshot.heroes:
+                member.id = member.character_id = pid
+            for index, item in enumerate(snapshot.items, 1):
+                item.character_id = item.object_id = pid
+                item.id = index
+            for entity in [*snapshot.buildings, *snapshot.stars]:
+                entity.character_id = pid
+            if snapshot.systems is not None:
+                snapshot.systems.character_id = pid
+            room.companion_snapshots[pid] = snapshot
+        room.ready.add(pid)
+        return pid
+
     def leave(self, player_id: int) -> tuple[Room, bool] | None:
         """Tira o jogador da sala. Devolve (sala, dissolvida); o dono sair dissolve a sala."""
         room = self.of(player_id)
         if room is None:
             return None
         if room.master == player_id:
+            room.encounters.cancel()
             for other in room.members:
                 self._of.pop(other, None)
             del self._rooms[room.id]
             return room, True
         room.seats[room.seats.index(player_id)] = OPEN
         room.ready.discard(player_id)
+        room.rewarded.discard(player_id)
+        room.returned_from_campaign.discard(player_id)
+        room.companions.pop(player_id, None)
+        room.companion_snapshots.pop(player_id, None)
+        room.companion_moves.pop(player_id, None)
+        room.positions.pop(player_id, None)
         del self._of[player_id]
         return room, False
 
     def close(self, room: Room) -> None:
         """A sala acabou sem aviso de saída (a de veículo entrando na partida: o 125 descarta a sala no cliente)."""
+        room.encounters.cancel()
         for pid in room.members:
             self._of.pop(pid, None)
         self._rooms.pop(room.id, None)
 
     def hand_over(self, room: Room, player_id: int) -> bool:
         """Dono passa o comando para outro membro da sala."""
-        if player_id not in room.members or player_id == room.master:
+        if player_id not in room.members or player_id == room.master or player_id in room.companions:
             return False
         room.master = player_id
         room.ready.discard(player_id)  # o dono não tem "pronto"

@@ -26,6 +26,7 @@ from ...services import ledger
 from .. import castle as cs
 from .. import events as ev
 from .. import marriage_tree as tree
+from .. import marriage_ring
 from .. import rewards, rules, social
 from ..builders import login as b
 from ..builders.player import item_moved
@@ -34,7 +35,7 @@ from ..router import router
 from ..session import GameContext, GameSession
 from .hero import send_items
 from .login import player_info, tokens_msg
-from .player import alert, granted
+from .player import _army, alert, granted
 
 S_PROPOSALS, S_QUALITY, S_LOVER, S_ROOMS, S_TASKS = 4656, 4658, 4659, 4662, 4675
 S_DEAL_DIVORCE, S_MATES, S_MATE_SHOP, S_PLAYER = 358, 359, 365, 3
@@ -43,6 +44,7 @@ TREE_WATER, TREE_CULTIVATE, TREE_CLEAR, TREE_HARVEST, TREE_REFRESH = 1001, 1002,
 ROSE = 208034  # Rose Hazel: MarryTreeView, recompensa da colheita
 CHESTS = ((200, 2060475), (tree.TREE_MAX, 2060476), (tree.TREE_MAX + 1, 2060477))  # MarryTreeView: por status
 PROPOSE, ANSWER, QUALITY_ANSWER, DIVORCE, PROPOSE_INFO, ROOM_LIST = 1, 3, 5, 8, 9, 10
+RING_UPGRADE = 12
 ROOM_CREATE, RIDE, ROOM_ENTER = 6, 7, 13  # MarrySender.creatWeddingRoom/rideHorse/enterWeddingRoom
 CANCEL, FREE_DIVORCE, CONSULT, AGREE, FIND_MATES = 14, 15, 16, 17, 20
 POINT = 1  # payType 1 = só diamante (DivorceAlert confere ``point``); 0 = vinculados primeiro
@@ -93,6 +95,8 @@ async def _set(ctx: GameContext, cid: int, mate: int, state: int, now: datetime,
         m = Marriage(cid, mate, state, now)
     if m.mate_id != mate or state == MarriageState.ENGAGED:
         m.mate_id, m.since, m.married_at, m.spec_id = mate, now, None, 0
+        m.couple = ""
+        m.tree = ""
     if state == MarriageState.MARRIED:
         if m.state != MarriageState.MARRIED:
             m.married_at = now
@@ -186,16 +190,34 @@ async def _request(s: GameSession, msg: pb.MarriageOpMsg) -> None:
     if op == PROPOSE:
         other = s.ctx.online.get(msg.property1)  # o pedido é feito em time de 2: o alvo está online
         target = other.snapshot.character if other is not None and other.snapshot else None
-        ok = target is not None and target.id != c.id and target.sex != c.sex and _single(mine, now)
-        ok = ok and c.grades >= MIN_GRADE and target is not None and target.grades >= MIN_GRADE
-        if not ok or other is None or other.snapshot is None:
-            s.log.info("pedido de casamento recusado", alvo=msg.property1)
+        def refuse(reason: str, message: str) -> None:
+            s.log.info(
+                "Marriage proposal refused", target=msg.property1, reason=reason,
+                proposer_level=c.grades, target_level=target.grades if target is not None else None,
+                proposer_sex=c.sex, target_sex=target.sex if target is not None else None,
+            )
+            alert(s, message)
+
+        if other is None:
+            refuse("target_offline", "The other character must be online.")
+            return
+        if other.snapshot is None or target is None:
+            refuse("target_not_loaded", "The other character has not finished logging in.")
+            return
+        if target.id == c.id:
+            refuse("self_proposal", "You cannot propose to yourself.")
+            return
+        if not _single(mine, now):
+            refuse("proposer_not_single", "You are already engaged or married.")
+            return
+        if c.grades < MIN_GRADE or target.grades < MIN_GRADE:
+            refuse("minimum_level", f"Both characters must be at least level {MIN_GRADE} to get engaged.")
             return
         if not _single(other.snapshot.marriage, now):
-            alert(s, NOT_SINGLE)
+            refuse("target_not_single", "The other character is already engaged or married.")
             return
         if not _rings(s):
-            alert(s, NO_RING)
+            refuse("missing_ring", NO_RING)
             return
         text = msg.property3[:TEXT_MAX]
         _proposals.setdefault(msg.property1, {})[s.player_id] = (text, now)
@@ -264,22 +286,24 @@ async def _request(s: GameSession, msg: pb.MarriageOpMsg) -> None:
         if op == ROOM_CREATE:
             await wedding.create(s)
         elif op == ROOM_LIST:
-            wedding.room_list(s)
+            await wedding.room_list(s)
         elif op == RIDE:
             await wedding.ride(s)
         else:
             await wedding.enter(s, msg)
+    elif op == RING_UPGRADE:
+        await upgrade_ring(s, msg)
     elif op == FIND_MATES:  # sem chamador na interface inglesa (MarrySender.findMates)
         out = pb.RecommendListMsg()
         for other in s.ctx.online.sessions():
             o = other.snapshot
-            if o is None or o.character.sex == c.sex or o.character.grades < MIN_GRADE or not _single(o.marriage, now):
+            if o is None or o.character.id == c.id or o.character.grades < MIN_GRADE or not _single(o.marriage, now):
                 continue
             if len(out.girlList) + len(out.boyList) < MATES_MAX:
                 (out.boyList if o.character.sex else out.girlList).append(_mate_player(o.character))
         s.send(S_MATES, out)
     else:
-        # 12 aliança; 18 helpMateTrain (ajuda de satisfação, sem
+        # 18 helpMateTrain (ajuda de satisfação, sem
         # chamador no inglês)
         s.log.info("operação de casamento sem suporte", op=op)
 
@@ -305,6 +329,9 @@ async def _buy_spec(s: GameSession, msg: pb.MarriageOpMsg) -> None:
     mate = s.ctx.online.get(m.mate_id) if m is not None else None
     if m is None or m.state not in _CEREMONY or spec is None or mate is None:
         s.log.info("15049 recusado", spec=msg.property1)
+        return
+    if couple(m).get("reserved"):
+        alert(s, "You already have a paid wedding reservation. Open Ceremony Hall.")
         return
     c, price = snap.character, _price(s, m, spec)
     if price > c.point + (c.gift_token if msg.payType != POINT else 0):
@@ -337,6 +364,9 @@ async def _quality_answer(s: GameSession, accept: bool) -> None:
     spec = s.ctx.templates.get("MarrySpecTempInfos", spec_id)
     if payer is None or payer.snapshot is None or spec is None:
         return
+    if couple(m).get("reserved") or couple(payer.snapshot.marriage).get("reserved"):
+        alert(s, "You already have a paid wedding reservation.")
+        return
     entry = _pay(s, payer.snapshot.character, _price(s, m, spec), pay_type, "wedding")
     if entry is None:
         return
@@ -358,23 +388,52 @@ async def reserve(s: GameSession, spec_id: int, paid: Character, entry: object) 
     await _announce(s.ctx, *rows)
     if (payer := s.ctx.online.get(paid.id or 0)) is not None and payer.snapshot is not None:
         payer.send(S_PLAYER, b.complete(player_info(payer, payer.snapshot)))
+    from . import wedding
+
+    room = await wedding.ensure_room(s)
+    if room is not None:
+        wedding.notify_room(s, room)
+    alert(s, "Wedding reserved. Open Ceremony Hall and select My Room.")
+    if payer is not None and payer is not s:
+        alert(payer, "Wedding reserved. Open Ceremony Hall and select My Room.")
 
 
 async def ensure_tree(ctx: GameContext, snap: PlayerSnapshot) -> None:
     """Casado sem árvore: copia a do cônjuge ou planta uma nova nas duas linhas (o 4386 é montado sem ``await``)."""
     m = snap.marriage
-    if m is None or m.state != MARRIED or m.tree:
+    if m is None or m.state != MARRIED:
         return
     mate = await _row(ctx, m.mate_id)
-    if mate is not None and mate.tree:
-        m.tree = mate.tree
-        await ctx.characters.save(m)
+    if mate is None or mate.state != MARRIED or mate.mate_id != m.character_id:
+        return
+    ids = {m.character_id, m.mate_id}
+    for candidate in (m.tree, mate.tree):
+        if not candidate:
+            continue
+        try:
+            data = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict) or {data.get("userIdA"), data.get("userIdB")} != ids:
+            continue
+        if m.tree != candidate or mate.tree != candidate:
+            m.tree = mate.tree = candidate
+            await ctx.characters.save(m, mate)
         return
     other = (await social.characters(ctx, [m.mate_id])).get(m.mate_id)
-    if other is None or mate is None:
+    if other is None:
         return
     m.tree = mate.tree = json.dumps(tree.new(snap.character, other, ctx.templates, ctx.clock.now()))
     await ctx.characters.save(m, mate)
+
+
+def push_tree(ctx: GameContext, m: Marriage | None) -> None:
+    """Publish the initial tree to both clients after their marriage state changes."""
+    if m is None or (shown := tree.view(m, ctx.clock.now())) is None:
+        return
+    for cid in (m.character_id, m.mate_id):
+        if (session := ctx.online.get(cid)) is not None:
+            session.send(S_TREE, shown)
 
 
 async def _store(s: GameSession, t: dict[str, Any], *extra: object, delete: tuple[object, ...] = ()) -> None:
@@ -423,7 +482,7 @@ async def _cultivate(s: GameSession, t: dict[str, Any], now: datetime) -> bool:
         return False
     if t[count] >= _config(s.ctx, "mar_tree_train_count", 10):
         return False
-    bench = [i for i in snap.items if i.bag_type == BagType.STORE and 0 <= i.pos < tree.BENCH]
+    bench = [i for i in snap.items if i.bag_type == BagType.STORE and 0 <= i.pos < tree.BENCH and not i.is_locked]
     fed = [(i, int((s.ctx.templates.get("ItemTempInfos", i.template_id) or {}).get("Feed") or 0)) for i in bench]
     fed = [(i, f) for i, f in fed if f > 0]
     if not fed:
@@ -520,7 +579,11 @@ async def marriage_tree(s: GameSession, msg: pb.MarriageOpMsg) -> None:
     elif msg.opType == TREE_REFRESH:
         ok = await _refresh(s, t, now)
     if not ok:
-        s.log.info("8773 recusado", op=msg.opType)
+        s.log.info("Marriage tree operation refused", op=msg.opType, has_tree=bool(t),
+                   growing=_growing(t, now) if t else False)
+        if t:
+            s.send(S_TREE, tree.msg(t))
+        alert(s, "This marriage tree action is not available right now.")
 
 
 # ---- pontos do casal ---------------------------------------------------------------------------------------------
@@ -549,6 +612,69 @@ async def add_happy(s: GameSession, points: int, *extra: object) -> None:
         row.couple = json.dumps(data)
     await s.ctx.characters.save(*rows, *extra)
     await _announce(s.ctx, *rows)
+
+
+async def use_rose_hazel(s: GameSession, item: Item, count: int) -> bool:
+    """Rose Hazel grants one shared Satisfaction point per item (including bulk use)."""
+    snap = s.snapshot
+    assert snap is not None
+    m = snap.marriage
+    if m is None or m.state != MARRIED:
+        alert(s, "You must be married to use Rose Hazels.")
+        return False
+    mate = await _row(s.ctx, m.mate_id)
+    if (mate is None or mate.state != MARRIED or mate.mate_id != s.player_id
+            or item not in snap.items or item.template_id != ROSE or item.is_locked
+            or item.bag_type != BagType.BAG or not 0 < count <= item.count):
+        return False
+    data = couple(m)
+    data["happy"] += count
+    changed, deleted = rules.take_items(snap, [item], count)
+    m.couple = mate.couple = json.dumps(data)
+    await s.ctx.characters.save(m, mate, *changed, delete=tuple(deleted))
+    send_items(s, changed, deleted)
+    await _announce(s.ctx, m, mate)
+    return True
+
+
+async def upgrade_ring(s: GameSession, msg: pb.MarriageOpMsg) -> None:
+    snap = s.snapshot
+    assert snap is not None
+    m = snap.marriage
+    if m is None or m.state != MARRIED or msg.property1 not in (1, 2) or msg.payType not in (0, 1):
+        return
+    mate = await _row(s.ctx, m.mate_id)
+    if mate is None or mate.state != MARRIED or mate.mate_id != s.player_id:
+        return
+    data = couple(m)
+    grade, gp = marriage_ring.progress(m, s.player_id)
+    grade, gp, used = marriage_ring.advance(
+        s.ctx.templates, grade, gp, int(data["happy"]), 1 if msg.property1 == 1 else 50,
+        lucky_chance=max(0.0, min(1.0, float(s.ctx.world.settings.get("marriage_ring_lucky_chance", 0.10)))),
+    )
+    if not used:
+        alert(s, "Your wedding ring is at its current upgrade limit.")
+        return
+    hearts = sorted(
+        (i for i in snap.items if i.template_id == marriage_ring.HEART and i.bag_type == BagType.BAG),
+        key=lambda i: i.pos,
+    )
+    material = min(used, sum(i.count for i in hearts))
+    cost = (used - material) * max(0, _config(s.ctx, "mar_ring_points", 10))
+    entry = _pay(s, snap.character, cost, msg.payType, "marriage_ring") if cost else None
+    if cost and entry is None:
+        alert(s, "Not enough Balens to upgrade your wedding ring.")
+        return
+    changed, deleted = rules.take_items(snap, hearts, material)
+    data.setdefault("rings", {})[str(s.player_id)] = {"grade": grade, "gp": gp}
+    m.couple = mate.couple = json.dumps(data)
+    await s.ctx.characters.save(
+        m, mate, snap.character, *changed, *([entry] if entry is not None else []), delete=tuple(deleted)
+    )
+    send_items(s, changed, deleted)
+    await _announce(s.ctx, m, mate)
+    s.send(S_PLAYER, b.complete(player_info(s, snap)))
+    _army(s)
 
 
 def _points_cfg(s: GameSession) -> dict[str, Any]:
@@ -857,6 +983,12 @@ def load_pending(data: dict[str, Any]) -> None:
     """Devolve o que ``dump_pending`` gravou (arranque)."""
     from . import wedding  # wedding importa este módulo
 
+    # Startup restores a snapshot, not an incremental merge.
+    _proposals.clear()
+    _offers.clear()
+    _divorce_asks.clear()
+    _heart_asks.clear()
+    _hearts.clear()
     for t, d in data.get("proposals", {}).items():
         _proposals[int(t)] = {int(p): (x, datetime.fromisoformat(w)) for p, (x, w) in d.items()}
     _offers.update({int(k): (v[0], v[1], v[2]) for k, v in data.get("offers", {}).items()})

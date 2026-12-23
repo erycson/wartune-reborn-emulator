@@ -50,10 +50,8 @@ QUALITIES = ("superior", "normal", "inferior")
 COLLECT = (5, 6, 7, 8, 9)  # nós 91/2380 (visto #9478)
 DELIVER = {1: 11, 2: 12}  # "Resource Recovery Officer" de cada lado (param1 = time, visto #9478)
 CAMP = {1: (179, 75), 2: (17, 76)}  # nascer e renascer: nós 001/002 (param1 = time); visto #9477, #9795, #9653
-# guardiões vivos (state 1) na entrada: no 4002 os do time 2 (13-18, visto 121453 #8292); no 4005/4007 todos 8
-# (152321 #9478, #14235). Um vivo persegue o inimigo que chega perto e puxa luta (visto #10205-#10341).
-# No 4003 só os dois Morkan Knight (21, 22) do time 1 (20261101 #3840); vencido pelo inimigo, 128 nodeState 8 (#6197).
-ALIVE_GUARDIANS: dict[int, tuple[int, ...]] = {4002: (13, 14, 15, 16, 17, 18), 4003: (21, 22)}
+# Start each field with all six guardians per side alive, rather than captured partial states.
+ALIVE_GUARDIANS: dict[int, tuple[int, ...]] = {cid: tuple(range(13, 25)) for cid in FIELDS}
 GUARDIAN_BATTLE = 32  # 157 battleType 32 e 4103 battleScene 11, como o PvP (visto #10211, #10336)
 EXIT_GATES = (121, 122)  # morto não sai (visto #9840 "You cannot leave camp when dead!")
 # entrada da base de cada lado (masterType 131, param1 = dono): o inimigo não entra (20261101 #6129, #6921-#6998:
@@ -69,6 +67,13 @@ def in_base(team: int, pos: tuple[int, int]) -> bool:
 
 # mina (visto #1923-#2312): o carrinho sai no nó 3, a coleta é o nó 6 e o minério é o nó 9
 CART_NODE, PICK_NODE, ORE_NODE = 3, 6, 9
+# MineralUIMediator exposes a collection button on sonType 2351 (ORE_NODE).
+MINE_COLLECT_NODES = frozenset((PICK_NODE, ORE_NODE))
+CART_BODY = (
+    "Get Minecart| If you want to collect Amethyst, you'll need to bring a minecart! "
+    "A higher level minecart will yield "
+    "higher level rewards. (Adv. Minecarts are available daily from 19:30-20:00)"
+)  # (visto #1962)
 CARTS_ADV = 1  # quality do carrinho avançado (visto "You received a Adv. Minecart." e quality 1, #1956)
 # fora da janela o carrinho é o comum (CART_BODY: "Adv. Minecarts are available daily from 19:30-20:00");
 # TODO(inventado): quality 0 para ele
@@ -122,6 +127,8 @@ class Field:
     opened: datetime
     marks: dict[int, Mark] = field(default_factory=dict)
     points: dict[int, int] = field(default_factory=lambda: dict.fromkeys(SIDES, 0))
+    chases: dict[int, int] = field(default_factory=dict)  # guardian node -> pursued player
+    defeated: set[int] = field(default_factory=set)
     busy: set[int] = field(default_factory=set)  # guardiões numa luta (128 nodeState 4)
     first_blood: bool = False  # o primeiro abate da partida já saiu
     begun: bool = False  # o 4456 do começo (contagem de 10 s) já saiu
@@ -334,7 +341,8 @@ def mine_nodes() -> dict[int, dict[str, Any]]:
 
     nodes = [
         node(ORE_NODE, 91, 2351, ORE_POS, "Amethyst Ore"),
-        node(CART_NODE, 92, 2352, CART_POS, "Minecart Dispatcher"),  # TODO(inventado): tipo do carrinho
+        # PosType.COPY_HANDLER (61) sends 5125; FALL_CHEST (92) opens a local loot window.
+        {**node(CART_NODE, 61, 2352, CART_POS, "Minecart Dispatcher"), "param3": CART_BODY},
         node(PICK_NODE, 91, 2350, MINE_PICK_POS, "Amethyst Pile"),  # TODO(inventado): tipo da coleta
     ]
     return {n["campDataId"]: n for n in nodes}
